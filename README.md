@@ -23,13 +23,30 @@ transmet la requête au relais OpenAI-compatible de cadger.
   `/api/v1/events`), puis la requête part normalement. Aucune attente de 6 h :
   un PC utilisé par un humain (`human`) ou éteint pour ce démarrage (`off`) n'est
   jamais réveillé et la requête échoue avec un message clair.
-- **Réglages dans OpenCode Desktop** : `Réglages > Cadger` (URL du PC, jeton,
-  MAC de réveil, délai de réveil), carte d'état (prêt / endormi / utilisé par
-  quelqu'un / jeton refusé, modèle actif, contexte/KV/vision), boutons
-  « Réveiller le PC gaming », « Actualiser l'état » et « Rafraîchir les
-  modèles », liste des modèles installés.
-- **Outils pour l'agent** : `cadger_status`, `cadger_wake`,
-  `cadger_refresh_models`.
+- **Tout piloter depuis OpenCode Desktop** : `Réglages > Cadger` reprend
+  **toutes les fonctions du plugin Hermes**, pour qu'un utilisateur d'OpenCode
+  seul n'ait jamais besoin de Hermes :
+  - **Connexion** : URL, jeton, MAC Wake-on-LAN, délai de réveil, carte d'état
+    (prêt / endormi / utilisé par quelqu'un / jeton refusé, modèle actif,
+    contexte/KV/vision, inactivité avant extinction auto, requêtes en cours),
+    réveil, liste des modèles installés.
+  - **Modèles** : modèle actif et tuning (contexte, cache KV, vision),
+    modèles installés (utiliser / supprimer), offres téléchargeables de la
+    bibliothèque (avec lecteur d'images), ajout d'un GGUF par URL, suivi des
+    téléchargements.
+  - **Moteur** : `engine.env` éditable (variables `TUNE`, `MTP`,
+    `VRAM_RESERVE`…), benchmark (modes déclarés par le moteur), journal du
+    moteur, diagnostic de l'installation.
+  - **Système** : extinction automatique (`idle_timeout`), mises à jour
+    automatiques du moteur et de cadger, choix du moteur actif, vérification
+    des mises à jour, redémarrage du moteur, opérations en cours.
+- **Outils pour l'agent** (mêmes fonctions que les outils Hermes) :
+  `cadger_status`, `cadger_wake` (`wait`), `cadger_models`, `cadger_model`
+  (modèle + tuning), `cadger_bench`, `cadger_logs`, `cadger_doctor`,
+  `cadger_restart`, `cadger_refresh_models`.
+- Seules les fonctions propres à Hermes (journal des réveils du client Hermes,
+  sauvegarde/restauration du profil Hermes) ne sont pas reprises : elles
+  concernent la configuration Hermes elle-même, pas le PC gaming.
 
 ## Prérequis
 
@@ -51,7 +68,7 @@ opencode plugin add github:Y-Solo/cadger-opencode
 Équivalents :
 
 ```sh
-opencode plugin add github:Y-Solo/cadger-opencode#v0.1.1      # version précise d'un tag
+opencode plugin add github:Y-Solo/cadger-opencode#v0.2.0      # version précise d'un tag
 opencode plugin add github:Y-Solo/cadger-opencode#<commit>    # commit précis
 ```
 
@@ -143,9 +160,15 @@ visible PC éteint. La fenêtre de contexte affichée par OpenCode suit celle du
 
 | Outil | Rôle |
 |---|---|
-| `cadger_status` | état du PC (phase, modèle actif, contexte/KV/vision) et modèles installés — ne réveille pas le PC |
-| `cadger_wake` | réveille le PC (Wake-on-LAN) et attend qu'il serve |
-| `cadger_refresh_models` | relit la liste des modèles installés et la fenêtre de contexte |
+| `cadger_status` | état complet du PC : phase, moteur, modèle actif et tuning, inactivité avant extinction auto, requêtes en cours, benchmark, modes de benchmark, modèles installés — ne réveille pas le PC |
+| `cadger_wake` | réveille le PC (Wake-on-LAN) ; `wait=true` attend qu'il serve (ne réveille jamais un PC `human`/`off`) |
+| `cadger_models` | modèle actif, modèles installés, offres téléchargeables de la bibliothèque |
+| `cadger_model` | choisit le modèle actif (`ref`) et/ou règle le tuning (`context`, `kv`, `vision`) ; sans argument liste le modèle actif et les modèles connus |
+| `cadger_bench` | liste les modes de benchmark, en démarre un (`mode`), ou suit une opération (`operation_id`) |
+| `cadger_logs` | fin du journal du moteur (1 à 500 lignes) + dernière sortie de lancement |
+| `cadger_doctor` | diagnostic de l'installation cadger sur le PC gaming |
+| `cadger_restart` | redémarre le moteur avec ses réglages actuels |
+| `cadger_refresh_models` | relit la liste des modèles installés et la fenêtre de contexte (liste déroulante d'OpenCode) |
 
 ## Comment ça marche
 
@@ -160,7 +183,11 @@ visible PC éteint. La fenêtre de contexte affichée par OpenCode suit celle du
     bascule le modèle avant chaque requête du fournisseur, avec `AbortSignal`
     (arrêter le tour annule l'attente) ;
   - `ctx.rpc` expose `status`, `getSettings`, `setSettings`, `refreshModels`,
-    `wake` pour le GUI et pour tout client OpenCode ;
+    `wake`, et `api` — un passe-plat **sur liste blanche** vers les routes
+    `/api/v1/*` du contrôleur (état, modèles, bibliothèque, moteur, `engine.env`,
+    benchmark, journal, diagnostic, réglages, opérations, mises à jour,
+    redémarrage), la même surface que le tableau de bord Hermes. Toute autre
+    route est refusée avant tout appel réseau ;
   - `ctx.storage` garde les réglages, le cache de la bibliothèque et les durées
     mesurées (dernier réveil).
 - **Client cadger** (`src/core/cadger.ts`) : un seul fichier sans dépendance
@@ -168,9 +195,11 @@ visible PC éteint. La fenêtre de contexte affichée par OpenCode suit celle du
   corps `POST /api/v1/model` en conservant contexte/KV/vision). Même logique
   que le provider Hermes (`cadger-hermes`).
 - **Part GUI Desktop** (`gui/plugin.toml` + `gui/init.ts`, contrat `1.15`) :
-  une page de réglages qui appelle le RPC du serveur. Volontairement mince et
-  isolée : si une mise à jour de Desktop casse le GUI, le fournisseur et le
-  réveil continuent de fonctionner côté serveur.
+  une page de réglages à 4 onglets (Connexion, Modèles, Moteur, Système) qui
+  appelle le RPC du serveur ; toute la logique et les appels au PC restent
+  côté serveur. Volontairement mince et isolée : si une mise à jour de Desktop
+  casse le GUI, le fournisseur, le réveil et les outils continuent de
+  fonctionner côté serveur.
 
 ### Pourquoi ça ne casse pas aux mises à jour
 
@@ -192,6 +221,9 @@ visible PC éteint. La fenêtre de contexte affichée par OpenCode suit celle du
 - Le jeton est stocké dans le stockage serveur du plugin (base OpenCode) et
   envoyé seulement au PC gaming (`Authorization: Bearer …`), jamais à un tiers.
 - Le champ jeton de la page de réglages est masqué (`secure`).
+- Le RPC `api` du GUI n'atteint que les routes cadger explicitement autorisées
+  (liste blanche méthode + chemin, requête `lines` bornée) ; pas de proxy
+  arbitraire.
 - Le plugin ne lance aucun processus et n'écrit aucun fichier : réseau LAN
   (HTTP/SSE + un datagramme UDP Wake-on-LAN) uniquement.
 - Comme pour Hermes : le PC gaming n'expose pas TLS sur le LAN ; utilise-le sur
@@ -216,19 +248,19 @@ n'est écrit dans ta configuration OpenCode.
 Aucune publication npm : les versions sont des **tags GitHub**.
 
 1. Bumper la version à l'identique dans `package.json` et `gui/plugin.toml`
-   (ex. `0.1.1`), commit sur `main`.
+   (ex. `0.2.0`), commit sur `main`.
 2. Pousser le tag :
 
    ```sh
-   git tag v0.1.1
-   git push origin v0.1.1
+   git tag v0.2.0
+   git push origin v0.2.0
    ```
 
 3. `.github/workflows/release.yml` vérifie que le tag correspond aux deux
    versions, relance `npm ci`, le typecheck et les tests, puis crée la
    **GitHub Release** (`gh release create --generate-notes`).
 4. Les utilisateurs installent `github:Y-Solo/cadger-opencode` (et mettent à
-   jour avec `opencode plugin update`) ou épinglent `github:Y-Solo/cadger-opencode#v0.1.1`.
+   jour avec `opencode plugin update`) ou épinglent `github:Y-Solo/cadger-opencode#v0.2.0`.
 
 ## Licence
 

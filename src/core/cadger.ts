@@ -45,6 +45,8 @@ export interface ApiResult {
   /** HTTP status, or 0 when the PC could not be reached. */
   status: number
   json: any
+  /** Value of the controller's X-LLM-State header ("" when absent). */
+  state?: string
 }
 
 export interface SelectBody {
@@ -238,7 +240,7 @@ export async function apiCall(
   options: { timeoutMs?: number; signal?: AbortSignal; fetchImpl?: FetchLike } = {},
 ): Promise<ApiResult> {
   const { timeoutMs = 10_000, signal, fetchImpl = fetch } = options
-  if (!target.root) return { status: 0, json: { error: { code: "unreachable", message: "no url" } } }
+  if (!target.root) return { status: 0, json: { error: { code: "unreachable", message: "no url" } }, state: "" }
   const headers: Record<string, string> = { Accept: "application/json", "User-Agent": USER_AGENT }
   if (target.token) headers.Authorization = "Bearer " + target.token
   if (body !== undefined) headers["Content-Type"] = "application/json"
@@ -251,9 +253,13 @@ export async function apiCall(
       signal: linked.signal,
     })
     const text = await response.text()
-    return { status: response.status, json: parseJson(text) }
+    return { status: response.status, json: parseJson(text), state: response.headers.get("x-llm-state") || "" }
   } catch (error) {
-    return { status: 0, json: { error: { code: "unreachable", message: String((error as Error)?.message || error) } } }
+    return {
+      status: 0,
+      json: { error: { code: "unreachable", message: String((error as Error)?.message || error) } },
+      state: "",
+    }
   } finally {
     linked.cleanup()
   }

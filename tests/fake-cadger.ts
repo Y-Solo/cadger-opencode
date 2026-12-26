@@ -56,6 +56,24 @@ export class FakeCadger {
   /** When true, "serving" is reported but the relay answers 503 (engine still starting). */
   engineDown = false
   relayProbes = 0
+  settings: Record<string, any> = {
+    idle_timeout: 600,
+    engine: "polystrata",
+    engine_auto_update: false,
+    cadger_auto_update: true,
+    proxy_port: 8081,
+  }
+  engineEnv: Record<string, string> = { TUNE: "fast" }
+  operations: any[] = []
+  benchRequests: any[] = []
+  logsRequests: number[] = []
+  restartRequests = 0
+  envRequests: any[] = []
+  downloads: any[] = []
+  deletions: any[] = []
+  fetches: any[] = []
+  updateChecks: any[] = []
+  engineRequests: any[] = []
   subscribers = new Set<ServerResponse>()
   timers: ReturnType<typeof setTimeout>[] = []
   model: FakeModelState
@@ -133,9 +151,28 @@ export class FakeCadger {
   snapshot(): any {
     return {
       phase: this.phase,
-      llm_state: this.phase,
+      llm_state: this.phase === "serving" ? "free" : this.phase,
+      engine: this.settings.engine,
+      engine_running: this.phase === "serving",
+      running_engine: this.phase === "serving" ? this.settings.engine : null,
       model: { ...this.model },
       model_selected: true,
+      idle_timeout: this.settings.idle_timeout,
+      idle_seconds: 12.5,
+      inflight: 0,
+      human: this.phase === "human",
+      retired: this.phase === "off",
+      benchmark: this.operations.find((op) => op.kind === "bench" && op.state === "running") ?? null,
+      engine_update: { state: "idle" },
+      cadger_update: { state: "idle" },
+      capabilities: {
+        openai_proxy: "/v1",
+        events: "/api/v1/events",
+        bench: true,
+        bench_values: ["quick", "thorough"],
+        fetch: true,
+        operations: true,
+      },
       updated_at: new Date().toISOString(),
     }
   }
@@ -250,30 +287,199 @@ export class FakeCadger {
         this.json(response, 503, { error: { code: "engine_not_ready", message: `phase ${this.phase}` }, phase: this.phase, retryable: true })
         return
       }
-      const family = String(body.family ?? "")
-      const model = String(body.model ?? "")
-      const ref = family === "file" ? `file:${model}` : `${family}/${model}`
-      const known = this.models.some((entry) => entry.ref === ref)
-      if (!known && family === "file" && model.length === 0) {
-        this.json(response, 400, { error: { code: "bad_request", message: "model is required" } })
+      const family = String(body.family ?? "").trim()
+      const model = String(body.model ?? "").trim()
+      const tuningOnly = !family && !model
+      const nextContext = body.context === undefined || body.context === null ? this.model.context : String(body.context)
+      const nextKv = body.kv === undefined ? this.model.kv : body.kv === null ? "" : String(body.kv)
+      const nextVision = body.vision === undefined || body.vision === null ? this.model.vision : String(body.vision)
+      if (tuningOnly) {
+        this.model = { ...this.model, context: nextContext, kv: nextKv, vision: nextVision }
+        this.publish()
+        this.json(response, 200, {
+          ok: true,
+          family: this.model.family,
+          model: this.model.model,
+          context: this.model.context,
+          kv: this.model.kv,
+          vision: this.model.vision,
+          note: "tuning applied",
+        })
         return
       }
+      const ref = family === "file" ? `file:${model}` : `${family}/${model}`
       this.phase = "starting"
       this.publish()
       const timer = setTimeout(() => {
-        this.model = {
-          ref,
-          family,
-          model,
-          context: String(body.context ?? this.model.context),
-          kv: String(body.kv ?? this.model.kv),
-          vision: String(body.vision ?? this.model.vision),
-        }
+        this.model = { ref, family, model, context: nextContext, kv: nextKv, vision: nextVision }
         this.phase = "serving"
         this.publish()
       }, this.options.switchDelayMs ?? 120)
       this.timers.push(timer)
-      this.json(response, 200, { ok: true, family, model, context: this.model.context, kv: this.model.kv, vision: this.model.vision })
+      this.json(response, 200, { ok: true, family, model, context: nextContext, kv: nextKv, vision: nextVision, note: "model selected" })
+      return
+    }
+    if (request.method === "GET" && path === "/api/v1/models") {
+      this.json(response, 200, {
+        object: "list",
+        engine: "polystrata",
+        phase: this.phase,
+        active: { family: this.model.family, model: this.model.model, context: this.model.context, kv: this.model.kv, vision: this.model.vision },
+        model_selected: true,
+        known: this.models.map((entry) => entry.ref),
+        available: this.models.filter((entry) => entry.installed !== false).map((entry) => entry.ref),
+        state: this.phase,
+      })
+      return
+    }
+    if (request.method === "GET" && path === "/api/v1/settings") {
+      this.json(response, 200, this.settings)
+      return
+    }
+    if (request.method === "PUT" && path === "/api/v1/settings") {
+      const body = await this.readBody(request)
+      const allowed = ["idle_timeout", "engine", "engine_auto_update", "cadger_auto_update"]
+      const changed: string[] = []
+      for (const key of allowed) {
+        if (key in body) {
+          const value = key === "idle_timeout" ? Number(body[key]) : body[key]
+          this.settings[key] = value
+          changed.push(key)
+        }
+      }
+      this.json(response, 200, { ok: true, changed, ...this.settings, note: "applied" })
+      return
+    }
+    if (request.method === "GET" && path === "/api/v1/engines") {
+      this.json(response, 200, {
+        object: "list",
+        active: this.settings.engine,
+        engines: [
+          { name: "polystrata", title: "PolyStrata", gist: "the Strata fork", active: this.settings.engine === "polystrata" },
+          { name: "llamacpp", title: "llama.cpp", gist: "classic", active: this.settings.engine === "llamacpp" },
+        ],
+      })
+      return
+    }
+    if (request.method === "POST" && path === "/api/v1/engine") {
+      const body = await this.readBody(request)
+      this.engineRequests.push(body)
+      const name = String(body.name ?? "")
+      const exists = name === "polystrata" || name === "llamacpp"
+      if (!exists) {
+        this.json(response, 400, { error: { code: "no_such_engine", message: `no such engine: ${name}` } })
+        return
+      }
+      this.settings.engine = name
+      this.json(response, 200, { ok: true, engine: name, changed: true, note: "restart requested" })
+      return
+    }
+    if (request.method === "GET" && path === "/api/v1/engine") {
+      this.json(response, 200, {
+        engine: this.settings.engine,
+        capabilities: { bench: { env: "BENCH", values: ["quick", "thorough"], reset: [] }, flags: false },
+        descriptor: { NAME: this.settings.engine, TITLE: "PolyStrata", GIST: "the Strata fork" },
+        tuning: { context: this.model.context, kv: this.model.kv, vision: this.model.vision },
+        tuning_forwarded: { context: true, kv: true, vision: true },
+        env: { ...this.engineEnv },
+        runtime: { phase: this.phase, unit: "cadger-engine", running: this.phase === "serving" },
+      })
+      return
+    }
+    if (request.method === "GET" && path === "/api/v1/engine/env") {
+      this.json(response, 200, { engine: this.settings.engine, env: { ...this.engineEnv }, path: "/data/engine.env" })
+      return
+    }
+    if (request.method === "PUT" && path === "/api/v1/engine/env") {
+      const body = await this.readBody(request)
+      this.envRequests.push(body)
+      for (const [key, value] of Object.entries(body.set ?? {})) this.engineEnv[key] = String(value)
+      for (const key of body.unset ?? []) delete this.engineEnv[String(key)]
+      this.json(response, 200, { ok: true, set: Object.keys(body.set ?? {}).sort(), unset: [...(body.unset ?? [])].sort(), env: { ...this.engineEnv }, note: "restart requested" })
+      return
+    }
+    if (request.method === "POST" && path === "/api/v1/engine/bench") {
+      const body = await this.readBody(request)
+      this.benchRequests.push(body)
+      if (this.phase === "human" || this.phase === "off") {
+        this.json(response, 409, { error: { code: "human_present", message: "a human is using this PC gaming: benchmark refused" } })
+        return
+      }
+      const mode = String(body.mode ?? "")
+      const id = `op-bench-${this.benchRequests.length}`
+      this.operations.unshift({ id, kind: "bench", mode, state: "done", result: { ok: true, mode } })
+      this.json(response, 202, { ok: true, operation_id: id, operation: { id, kind: "bench", mode, state: "done" } })
+      return
+    }
+    if (request.method === "GET" && path === "/api/v1/engine/logs") {
+      const lines = Number(url.searchParams.get("lines") ?? "80")
+      this.logsRequests.push(lines)
+      this.json(response, 200, {
+        engine: this.settings.engine,
+        lines,
+        log_tail: "fake log line 1\nfake log line 2",
+        log_tail_truncated: false,
+        launch_tail: "launch output",
+        launch_tail_truncated: false,
+        last_start: { state: "started" },
+      })
+      return
+    }
+    if (request.method === "GET" && path === "/api/v1/doctor") {
+      this.json(response, 200, { ok: true, counts: { ok: 1 }, checks: [{ name: "controller", status: "ok", message: "running" }] })
+      return
+    }
+    if (request.method === "POST" && path === "/api/v1/restart") {
+      await this.readBody(request)
+      this.restartRequests += 1
+      if (this.phase === "human" || this.phase === "off") {
+        this.json(response, 409, { error: { code: "human_present", message: "a human is using this PC gaming: the engine is stopped" } })
+        return
+      }
+      this.json(response, 200, { ok: true, phase: this.phase, engine: this.settings.engine, note: "restart requested" })
+      return
+    }
+    if (request.method === "POST" && path === "/api/v1/updates/check") {
+      const body = await this.readBody(request)
+      this.updateChecks.push(body)
+      this.json(response, 202, { ok: true, units: ["cadger-engine-update-check.service", "cadger-update-check.service"] })
+      return
+    }
+    if (request.method === "GET" && path === "/api/v1/operations") {
+      this.json(response, 200, { object: "list", operations: this.operations })
+      return
+    }
+    if (request.method === "GET" && path.startsWith("/api/v1/operations/")) {
+      const id = decodeURIComponent(path.slice("/api/v1/operations/".length))
+      const op = this.operations.find((item) => item.id === id)
+      if (!op) {
+        this.json(response, 404, { error: { code: "not_found", message: `no such operation: ${id}` } })
+        return
+      }
+      this.json(response, 200, op)
+      return
+    }
+    if (request.method === "POST" && path === "/api/v1/models/library/download") {
+      const body = await this.readBody(request)
+      this.downloads.push(body)
+      const ref = String(body.ref ?? "")
+      const id = `op-download-${this.downloads.length}`
+      const op = { id, kind: "model_download", state: "done", name: ref, result: { ref, vision: Boolean(body.vision) } }
+      this.operations.unshift(op)
+      this.json(response, 202, { ok: true, operation_id: id, operation: op })
+      return
+    }
+    if (request.method === "POST" && path === "/api/v1/models/library/delete") {
+      const body = await this.readBody(request)
+      this.deletions.push(body)
+      this.json(response, 200, { ok: true, ref: body.ref, deleted: [] })
+      return
+    }
+    if (request.method === "POST" && path === "/api/v1/models/fetch") {
+      const body = await this.readBody(request)
+      this.fetches.push(body)
+      const id = `op-fetch-${this.fetches.length}`
+      this.json(response, 202, { ok: true, operation_id: id, operation: { id, kind: "fetch", state: "running", name: body.name } })
       return
     }
     if (request.method === "GET" && path === "/v1/models") {

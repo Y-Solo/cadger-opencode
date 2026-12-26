@@ -134,6 +134,12 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void
   }
 }
 
+function runTool(mock: ReturnType<typeof createMockContext>, name: string, input: any = {}) {
+  const tool = mock.tools.get(name)
+  if (!tool) throw new Error(`no tool ${name}`)
+  return tool.execute(input, { signal: new AbortController().signal, progress: async () => undefined })
+}
+
 describe("Cadger server plugin", () => {
   let fake: FakeCadger
 
@@ -268,26 +274,201 @@ describe("Cadger server plugin", () => {
     fake.phase = "serving"
   })
 
-  it("exposes cadger_status, cadger_wake and cadger_refresh_models tools", async () => {
+  it("exposes the full Hermes-equivalent tool set", async () => {
     const mock = createMockContext()
     await (plugin as any).setup(mock.ctx)
     await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
 
-    assert.deepEqual([...mock.tools.keys()].sort(), ["cadger_refresh_models", "cadger_status", "cadger_wake"])
-    const statusTool = mock.tools.get("cadger_status")
-    const text = await statusTool.execute({}, { signal: new AbortController().signal, progress: async () => undefined })
-    assert.match(text.content, /Phase : serving/)
-    assert.match(text.content, /Modèles installés :/)
+    assert.deepEqual([...mock.tools.keys()].sort(), [
+      "cadger_bench",
+      "cadger_doctor",
+      "cadger_logs",
+      "cadger_model",
+      "cadger_models",
+      "cadger_refresh_models",
+      "cadger_restart",
+      "cadger_status",
+      "cadger_wake",
+    ])
 
-    const refresh = mock.tools.get("cadger_refresh_models")
-    const refreshed = await refresh.execute({}, { signal: new AbortController().signal, progress: async () => undefined })
+    const status = await runTool(mock, "cadger_status")
+    assert.match(status.content, /Phase : serving/)
+    assert.match(status.content, /Moteur : polystrata/)
+    assert.match(status.content, /Inactivité : 12\.5 s \/ 600 s/)
+    assert.match(status.content, /Modes de benchmark : quick, thorough/)
+    assert.match(status.content, /Modèles installés :/)
+
+    const refreshed = await runTool(mock, "cadger_refresh_models")
     assert.match(refreshed.content, /2 modèle\(s\) installé\(s\)/)
 
+    // wake without wait: an already-serving PC is never sent a magic packet
+    const already = await runTool(mock, "cadger_wake")
+    assert.match(already.content, /sert déjà/)
+    fake.phase = "starting"
+    const starting = await runTool(mock, "cadger_wake", { wait: false })
+    assert.match(starting.content, /déjà en cours de démarrage/)
     fake.phase = "human"
-    const wake = mock.tools.get("cadger_wake")
-    const refused = await wake.execute({}, { signal: new AbortController().signal, progress: async () => undefined })
+    const refused = await runTool(mock, "cadger_wake")
     assert.equal(refused.content, MESSAGES.in_use)
     fake.phase = "serving"
+  })
+
+  it("models / model tools: library listing, model switch, tuning, kv removal", async () => {
+    fake.phase = "serving"
+    fake.model = { ref: "file:Qwen4-test.gguf", family: "file", model: "Qwen4-test.gguf", context: "262144", kv: "nvfp4", vision: "yes" }
+    fake.models = defaultModels()
+    fake.selectBodies = []
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+
+    const listed = await runTool(mock, "cadger_models")
+    assert.match(listed.content, /Modèle actif : Qwen4 test \(Q4\)/)
+    assert.match(listed.content, /Installés : Qwen4 test \(Q4\) \(actif\) \[file:Qwen4-test\.gguf\], Qwen3\.6 test \(Q4\) \[file:Qwen3\.6-test\.gguf\]/)
+    assert.match(listed.content, /Téléchargeables : Pas installé \[file:not-installed\.gguf\]/)
+
+    // no-arg model tool lists via GET /api/v1/models
+    const info = await runTool(mock, "cadger_model")
+    assert.match(info.content, /Modèle actif : file\/Qwen4-test\.gguf/)
+    assert.match(info.content, /Modèles connus : file:Qwen4-test\.gguf, file:Qwen3\.6-test\.gguf\./)
+
+    // tuning-only call keeps the model, changes context and removes kv with "none"
+    fake.selectBodies = []
+    const tuned = await runTool(mock, "cadger_model", { context: "131072", kv: "none", vision: "gpu" })
+    assert.match(tuned.content, /Modèle actif : file\/Qwen4-test\.gguf/)
+    assert.match(tuned.content, /contexte 131072, KV aucun, vision gpu/)
+    assert.deepEqual(fake.selectBodies.at(-1), { context: "131072", kv: null, vision: "gpu" })
+    assert.equal(fake.model.context, "131072")
+    assert.equal(fake.model.kv, "")
+    assert.equal(fake.model.vision, "gpu")
+
+    // selecting a model by ref switches the PC
+    const switched = await runTool(mock, "cadger_model", { ref: "file:Qwen3.6-test.gguf", kv: "nvfp4" })
+    assert.match(switched.content, /Modèle actif : file\/Qwen3\.6-test\.gguf/)
+    assert.deepEqual(fake.selectBodies.at(-1), { family: "file", model: "Qwen3.6-test.gguf", kv: "nvfp4" })
+    await waitFor(() => fake.model.ref === "file:Qwen3.6-test.gguf" && fake.phase === "serving")
+    assert.equal(fake.model.context, "131072")
+    assert.equal(fake.model.vision, "gpu")
+
+    const bad = await runTool(mock, "cadger_model", { ref: "garbage" })
+    assert.match(bad.content, /Référence invalide/)
+    // restore for following tests
+    fake.model = { ref: "file:Qwen4-test.gguf", family: "file", model: "Qwen4-test.gguf", context: "262144", kv: "nvfp4", vision: "yes" }
+  })
+
+  it("bench / logs / doctor / restart tools reach the controller", async () => {
+    fake.phase = "serving"
+    fake.benchRequests = []
+    fake.logsRequests = []
+    fake.restartRequests = 0
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+
+    const modes = await runTool(mock, "cadger_bench")
+    assert.match(modes.content, /Modes de benchmark : quick, thorough/)
+    const started = await runTool(mock, "cadger_bench", { mode: "quick" })
+    assert.match(started.content, /Benchmark « quick » lancé \(operation_id=op-bench-\d+\)/)
+    const polled = await runTool(mock, "cadger_bench", { operation_id: started.content.match(/operation_id=([\w-]+)/)?.[1] })
+    assert.match(polled.content, /Opération op-bench-\d+ \(bench quick\) : done/)
+    assert.deepEqual(fake.benchRequests, [{ mode: "quick" }])
+
+    fake.phase = "human"
+    const refusedBench = await runTool(mock, "cadger_bench", { mode: "quick" })
+    assert.match(refusedBench.content, /benchmark refused/i)
+    fake.phase = "serving"
+
+    const logs = await runTool(mock, "cadger_logs", { lines: 20 })
+    assert.match(logs.content, /fake log line 1/)
+    assert.match(logs.content, /Dernière sortie de lancement/)
+    assert.deepEqual(fake.logsRequests, [20])
+    const badLogs = await runTool(mock, "cadger_logs", { lines: 0 })
+    assert.match(badLogs.content, /entre 1 et 500/)
+
+    const doctor = await runTool(mock, "cadger_doctor")
+    assert.match(doctor.content, /Diagnostic cadger : OK \(1 contrôle\(s\)\)/)
+    assert.match(doctor.content, /\[ok\] controller : running/)
+
+    const restarted = await runTool(mock, "cadger_restart")
+    assert.match(restarted.content, /Redémarrage du moteur demandé \(polystrata, phase serving\)/)
+    assert.equal(fake.restartRequests, 1)
+
+    fake.phase = "off"
+    const refusedRestart = await runTool(mock, "cadger_restart")
+    assert.match(refusedRestart.content, /a human is using this PC gaming/)
+    fake.phase = "serving"
+  })
+
+  it("api RPC: whitelisted routes work, everything else is refused", async () => {
+    fake.phase = "serving"
+    fake.settings = { idle_timeout: 600, engine: "polystrata", engine_auto_update: false, cadger_auto_update: true, proxy_port: 8081 }
+    fake.engineEnv = { TUNE: "fast" }
+    fake.envRequests = []
+    fake.downloads = []
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+
+    const state = await mock.rpc("api", { method: "GET", path: "/api/v1/state" })
+    assert.equal(state.status, 200)
+    assert.equal(state.state, "serving")
+    assert.equal(JSON.parse(state.json).phase, "serving")
+
+    const library = await mock.rpc("api", { method: "GET", path: "/api/v1/models/library" })
+    assert.equal(library.status, 200)
+    assert.equal(JSON.parse(library.json).object, "model_library")
+
+    const logs = await mock.rpc("api", { method: "GET", path: "/api/v1/engine/logs?lines=20" })
+    assert.equal(logs.status, 200)
+    assert.equal(JSON.parse(logs.json).lines, 20)
+
+    const op = await mock.rpc("api", { method: "GET", path: "/api/v1/operations/op-bench-1" })
+    assert.ok([200, 404].includes(op.status))
+
+    // mutations: settings, engine env, tuning, download
+    const saved = await mock.rpc("api", { method: "PUT", path: "/api/v1/settings", body: JSON.stringify({ idle_timeout: 300 }) })
+    assert.equal(saved.status, 200)
+    assert.equal(fake.settings.idle_timeout, 300)
+    const env = await mock.rpc("api", { method: "PUT", path: "/api/v1/engine/env", body: JSON.stringify({ set: { MTP: "1" }, unset: ["TUNE"] }) })
+    assert.equal(env.status, 200)
+    assert.deepEqual(fake.engineEnv, { MTP: "1" })
+    assert.deepEqual(fake.envRequests, [{ set: { MTP: "1" }, unset: ["TUNE"] }])
+    const tuned = await mock.rpc("api", { method: "POST", path: "/api/v1/model", body: JSON.stringify({ context: "262144" }) })
+    assert.equal(tuned.status, 200)
+    const download = await mock.rpc("api", { method: "POST", path: "/api/v1/models/library/download", body: JSON.stringify({ ref: "file:not-installed.gguf", vision: true }) })
+    assert.equal(download.status, 202)
+    assert.deepEqual(fake.downloads, [{ ref: "file:not-installed.gguf", vision: true }])
+    assert.ok(JSON.parse(download.json).operation_id)
+
+    // everything else is refused before any network call
+    for (const [method, path] of [
+      ["GET", "/api/v1/engine/flags"],
+      ["GET", "/api/v1/config/export"],
+      ["POST", "/api/v1/settings"],
+      ["DELETE", "/api/v1/state"],
+      ["GET", "/api/v1/../../etc/passwd"],
+      ["GET", "/api/v1/state?x=1"],
+      ["GET", "/api/v1/engine/logs?lines=abc"],
+      ["GET", "/api/v1/operations/op-1/extra"],
+      ["POST", "/api/v1/engine/flags"],
+      ["PUT", "/api/v1/model"],
+      ["POST", "/v1/chat/completions"],
+    ]) {
+      const refused = await mock.rpc("api", { method, path })
+      assert.equal(refused.status, 400, `${method} ${path} should be refused`)
+      assert.match(refused.json, /route refusée/)
+    }
+    const badJson = await mock.rpc("api", { method: "PUT", path: "/api/v1/settings", body: "{oops" })
+    assert.equal(badJson.status, 400)
+    assert.match(badJson.json, /corps JSON invalide/)
+  })
+
+  it("api RPC answers 503 not_configured when no URL is set", async () => {
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    const res = await mock.rpc("api", { method: "GET", path: "/api/v1/state" })
+    assert.equal(res.status, 503)
+    assert.match(res.json, /not_configured|configurée/)
   })
 
   it("refreshModels re-reads the library and reloads the provider", async () => {

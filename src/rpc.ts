@@ -109,6 +109,34 @@ export const CadgerRpc = Rpc.define({
         additionalProperties: false,
       },
     },
+    /**
+     * Whitelisted pass-through to the cadger controller's /api/v1 routes (the
+     * same surface the Hermes dashboard proxies): state, models, library,
+     * engine, logs, doctor, benchmark, settings, operations, updates, restart.
+     * `json` is the raw response body as JSON text, `state` the X-LLM-State header.
+     */
+    api: {
+      input: {
+        type: "object",
+        properties: {
+          method: { type: "string" },
+          path: { type: "string" },
+          body: { type: "string" },
+        },
+        required: ["method", "path"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          status: { type: "number" },
+          json: { type: "string" },
+          state: { type: "string" },
+        },
+        required: ["status", "json", "state"],
+        additionalProperties: false,
+      },
+    },
     /** Wake the PC gaming (Wake-on-LAN) and wait until it serves. */
     wake: {
       input: EMPTY,

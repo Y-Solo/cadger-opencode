@@ -1,6 +1,6 @@
 {
   "name": "opencode-cadger",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Cadger for OpenCode: a PC gaming's on-demand LLM as a provider, with automatic Wake-on-LAN, model switching and a Desktop settings page",
   "license": "MIT",
   "type": "module",
