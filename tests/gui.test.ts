@@ -99,20 +99,27 @@ async function loadGui(options: {
   let version = 0
   let page: any = null
 
-  const server = {
+  const server: { RpcAsync: (_rpcId: string, method: string, input: any) => Promise<any> } = {
     RpcAsync: async (_rpcId: string, method: string, input: any) => {
       calls.push({ method, input })
       options.onRpc?.(method, input)
       await Promise.resolve()
-      if (method === "getSettings") return { ok: true, status: 200, json: settings }
-      if (method === "status") return { ok: true, status: 200, json: status }
+      // Same shape as the real host (packages/desktop net/mod.rs): Server.RpcAsync
+      // resolves with the raw HTTP response, whose JSON body wraps the output.
+      if (method === "getSettings") return { ok: true, status: 200, json: { output: settings }, text: "" }
+      if (method === "status") return { ok: true, status: 200, json: { output: status }, text: "" }
       if (method === "setSettings") {
         settings = { ...settings, ...input }
-        return { ok: true, status: 200, json: { ok: true, error: "" } }
+        return { ok: true, status: 200, json: { output: { ok: true, error: "" } }, text: "" }
       }
-      if (method === "wake") return { ok: true, status: 200, json: { ok: true, phase: "serving", error: "" } }
-      if (method === "refreshModels") return { ok: true, status: 200, json: { ok: true, count: 2, error: "" } }
-      return { ok: false, status: 404, error: "unknown method" }
+      if (method === "wake") return { ok: true, status: 200, json: { output: { ok: true, phase: "serving", error: "" } }, text: "" }
+      if (method === "refreshModels") return { ok: true, status: 200, json: { output: { ok: true, count: 2, error: "" } }, text: "" }
+      return {
+        ok: false,
+        status: 404,
+        json: { _tag: "RpcError", type: "rpc.method_not_found", message: `Unknown RPC method ${method}` },
+        text: "",
+      }
     },
   }
   const toast = {
@@ -347,7 +354,14 @@ describe("Cadger Desktop settings page (gui/init.ts on a mock host)", () => {
     })
     const original = gui.server.RpcAsync
     gui.server.RpcAsync = async (rpcId: string, method: string, input: any) => {
-      if (method === "wake") return { ok: true, status: 200, json: { ok: false, phase: "human", error: "Le PC gaming est en cours d'utilisation par quelqu'un : réessaie quand il sera libre." } }
+      if (method === "wake") {
+        return {
+          ok: true,
+          status: 200,
+          json: { output: { ok: false, phase: "human", error: "Le PC gaming est en cours d'utilisation par quelqu'un : réessaie quand il sera libre." } },
+          text: "",
+        }
+      }
       return original(rpcId, method, input)
     }
     await gui.press("Réveiller le PC gaming")
@@ -356,5 +370,52 @@ describe("Cadger Desktop settings page (gui/init.ts on a mock host)", () => {
       title: "Cadger",
       text: "Le PC gaming est en cours d'utilisation par quelqu'un : réessaie quand il sera libre.",
     })
+  })
+
+  it("shows a toast with the RPC error message when the RPC route itself fails", async () => {
+    const gui = await loadGui({ status: servingStatus, settings: baseSettings })
+    const original = gui.server.RpcAsync
+    gui.server.RpcAsync = async (rpcId: string, method: string, input: any) => {
+      if (method === "wake") {
+        return {
+          ok: false,
+          status: 400,
+          json: { _tag: "RpcError", type: "rpc.invalid_input", message: "Expected object" },
+          text: "",
+        }
+      }
+      return original(rpcId, method, input)
+    }
+    await gui.press("Réveiller le PC gaming")
+    assert.equal(gui.toasts.at(-1)?.kind, "error")
+    assert.equal(gui.toasts.at(-1)?.text, "Expected object")
+  })
+
+  it("still renders when the status RPC fails (no script error: status becomes null)", async () => {
+    const gui = await loadGui({ status: servingStatus, settings: baseSettings })
+    const original = gui.server.RpcAsync
+    gui.server.RpcAsync = async (rpcId: string, method: string, input: any) => {
+      if (method === "status") {
+        return { ok: false, status: 503, json: undefined, text: "Service Unavailable", error: "HTTP 503" }
+      }
+      return original(rpcId, method, input)
+    }
+    await gui.press("Actualiser l'état")
+    const words = texts(gui.render())
+    assert.ok(words.includes("Chargement…"))
+    assert.equal(findNode(gui.render(), (node) => node.type === "button" && node.text === "Réveiller le PC gaming").disabled, true)
+  })
+
+  it("accepts a host returning the RPC output directly (no envelope)", async () => {
+    const gui = await loadGui({ status: servingStatus, settings: baseSettings })
+    const original = gui.server.RpcAsync
+    gui.server.RpcAsync = async (rpcId: string, method: string, input: any) => {
+      if (method === "status") return { ok: true, status: 200, json: { ...servingStatus, phase: "human", ok: false }, text: "" }
+      if (method === "getSettings") return { ok: true, status: 200, json: baseSettings, text: "" }
+      return original(rpcId, method, input)
+    }
+    // Re-run setup-side loads by creating a fresh page would be heavier; status is enough here.
+    await gui.press("Actualiser l'état")
+    assert.ok(texts(gui.render()).includes("Utilisé par quelqu'un"))
   })
 })

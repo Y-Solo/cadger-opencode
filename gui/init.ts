@@ -36,6 +36,30 @@ type WakeResult = { ok: boolean; phase: string; error: string }
 
 type BadgeVariant = "neutral" | "accent" | "subtle" | "warning" | "danger" | "success"
 
+type RpcResponse = { ok?: boolean; status?: number; json?: any; text?: string; error?: string } | null | undefined
+
+/**
+ * Server.RpcAsync resolves with the raw HTTP response of the RPC route: its
+ * `json` body is `{ output: <method output> }` (the generic /api/rpc route
+ * wraps the result), not the output itself. A host that returns the output
+ * directly is accepted too, so a contract change cannot break the page.
+ */
+function rpcOutput<T>(res: RpcResponse): T | null {
+  if (!res || !res.ok || !res.json || typeof res.json !== "object") return null
+  const body = res.json
+  const output = body.output !== undefined ? body.output : body
+  return output && typeof output === "object" ? (output as T) : null
+}
+
+/** Why an RPC call failed: declared RPC error message, transport error, or the fallback text. */
+function rpcMessage(res: RpcResponse, fallback: string): string {
+  if (res && res.json && typeof res.json === "object" && typeof res.json.message === "string" && res.json.message) {
+    return res.json.message
+  }
+  if (res && typeof res.error === "string" && res.error) return res.error
+  return fallback
+}
+
 export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
   const Toast = ctx.GetService("Toast")
@@ -62,11 +86,12 @@ export default plugin.defineWindow((ctx) => {
   function loadSettings() {
     task.spawn(async () => {
       const res = await Server.RpcAsync<Settings>(RPC, "getSettings", {})
-      if (!res.ok || !res.json) return
-      urlEditor.SetText(String(res.json.url || ""))
-      tokenEditor.SetText(String(res.json.token || ""))
-      macEditor.SetText(String(res.json.mac || ""))
-      timeoutEditor.SetText(String(res.json.wakeTimeout || 300))
+      const settings = rpcOutput<Settings>(res)
+      if (!settings) return
+      urlEditor.SetText(String(settings.url || ""))
+      tokenEditor.SetText(String(settings.token || ""))
+      macEditor.SetText(String(settings.mac || ""))
+      timeoutEditor.SetText(String(settings.wakeTimeout || 300))
       loaded = true
       dirty = false
       changed.Fire()
@@ -76,7 +101,7 @@ export default plugin.defineWindow((ctx) => {
   function loadStatus() {
     task.spawn(async () => {
       const res = await Server.RpcAsync<Status>(RPC, "status", {})
-      status = res.ok && res.json ? res.json : null
+      status = rpcOutput<Status>(res)
       changed.Fire()
     })
   }
@@ -95,14 +120,14 @@ export default plugin.defineWindow((ctx) => {
         wakeTimeout,
       })
       saving = false
-      const result = res.ok && res.json ? res.json : null
+      const result = rpcOutput<SaveResult>(res)
       if (result && result.ok) {
         dirty = false
         Toast.Success("Cadger", "Réglages enregistrés")
         loaded = true
         loadStatus()
       } else {
-        Toast.Error("Cadger", (result && result.error) || res.error || "Échec de l'enregistrement")
+        Toast.Error("Cadger", (result && result.error) || rpcMessage(res, "Échec de l'enregistrement"))
       }
       changed.Fire()
     })
@@ -115,9 +140,9 @@ export default plugin.defineWindow((ctx) => {
     task.spawn(async () => {
       const res = await Server.RpcAsync<WakeResult>(RPC, "wake", {})
       waking = false
-      const result = res.ok && res.json ? res.json : null
+      const result = rpcOutput<WakeResult>(res)
       if (result && result.ok) Toast.Success("Cadger", "PC gaming prêt")
-      else Toast.Error("Cadger", (result && result.error) || res.error || "Le PC gaming n'a pas pu être réveillé")
+      else Toast.Error("Cadger", (result && result.error) || rpcMessage(res, "Le PC gaming n'a pas pu être réveillé"))
       loadStatus()
       changed.Fire()
     })
@@ -130,9 +155,9 @@ export default plugin.defineWindow((ctx) => {
     task.spawn(async () => {
       const res = await Server.RpcAsync<RefreshResult>(RPC, "refreshModels", {})
       refreshing = false
-      const result = res.ok && res.json ? res.json : null
+      const result = rpcOutput<RefreshResult>(res)
       if (result && result.ok) Toast.Success("Cadger", `${result.count} modèle(s) installé(s) sur le PC gaming`)
-      else Toast.Error("Cadger", (result && result.error) || res.error || "Liste des modèles indisponible")
+      else Toast.Error("Cadger", (result && result.error) || rpcMessage(res, "Liste des modèles indisponible"))
       loadStatus()
       changed.Fire()
     })
