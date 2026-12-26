@@ -273,6 +273,49 @@ export function getLibrary(
   return apiCall(target, "GET", PATHS.library, undefined, { timeoutMs: 5000, ...options })
 }
 
+/** Does the OpenAI-compatible relay answer (i.e. is the engine behind the controller up)? */
+async function relayAnswers(
+  target: CadgerTarget,
+  options: { signal?: AbortSignal; fetchImpl?: FetchLike; timeoutMs?: number } = {},
+): Promise<boolean> {
+  const { signal, fetchImpl = fetch, timeoutMs = 3000 } = options
+  const linked = linkSignals(signal, timeoutMs)
+  try {
+    const headers: Record<string, string> = { Accept: "application/json", "User-Agent": USER_AGENT }
+    if (target.token) headers.Authorization = "Bearer " + target.token
+    const response = await fetchImpl(target.baseURL + "/models", { method: "GET", headers, signal: linked.signal })
+    try {
+      await response.body?.cancel()
+    } catch {
+      // nothing to release
+    }
+    // 404: the engine has no /models route but answered -> it is up. 5xx/502/503/504: not ready yet.
+    return !(response.status === 0 || response.status === 502 || response.status === 503 || response.status === 504)
+  } catch {
+    return false
+  } finally {
+    linked.cleanup()
+  }
+}
+
+/**
+ * The controller can report `serving` a moment before the engine's HTTP
+ * listener answers (typically right after a model switch). Wait briefly for
+ * the relay before sending the real request, so it succeeds on the first try.
+ */
+async function waitForRelay(
+  target: CadgerTarget,
+  deadline: number,
+  options: { signal?: AbortSignal; fetchImpl?: FetchLike } = {},
+): Promise<void> {
+  const until = Math.min(deadline, Date.now() + 15_000)
+  while (Date.now() < until) {
+    if (options.signal?.aborted) return
+    if (await relayAnswers(target, options)) return
+    await pause(Math.min(500, Math.max(0, until - Date.now())), options.signal)
+  }
+}
+
 export function phaseOf(state: any): string {
   return state && typeof state === "object" && typeof state.phase === "string" ? state.phase : ""
 }
@@ -664,6 +707,9 @@ export async function ensureReady(
       switched = true
       switchSeconds = round1((now() - switchStarted) / 1000)
     }
+
+    // "serving" is reported by the controller; make sure the relay answers before the request flies.
+    await waitForRelay(target, deadline, { signal, fetchImpl })
 
     return { ok: true, state, woke, switched, wakeSeconds, switchSeconds }
   } catch (error) {

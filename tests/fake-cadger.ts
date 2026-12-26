@@ -53,6 +53,9 @@ export class FakeCadger {
   selectBodies: any[] = []
   chatRequests: any[] = []
   stateRequests = 0
+  /** When true, "serving" is reported but the relay answers 503 (engine still starting). */
+  engineDown = false
+  relayProbes = 0
   subscribers = new Set<ServerResponse>()
   timers: ReturnType<typeof setTimeout>[] = []
   model: FakeModelState
@@ -270,6 +273,19 @@ export class FakeCadger {
       }, this.options.switchDelayMs ?? 120)
       this.timers.push(timer)
       this.json(response, 200, { ok: true, family, model, context: this.model.context, kv: this.model.kv, vision: this.model.vision })
+      return
+    }
+    if (request.method === "GET" && path === "/v1/models") {
+      this.relayProbes += 1
+      if (this.phase !== "serving" || this.engineDown) {
+        this.json(response, 503, {
+          error: { code: "engine_unreachable", message: "cadger is serving but the engine did not answer" },
+          phase: this.phase,
+          retryable: true,
+        })
+        return
+      }
+      this.json(response, 200, { object: "list", data: [{ id: "cadger", object: "model", owned_by: "cadger" }] })
       return
     }
     if (request.method === "POST" && path === "/v1/chat/completions") {

@@ -276,6 +276,24 @@ describe("ensureReady against a fake cadger", () => {
     assert.equal(woke, 0)
   })
 
+  it("waits briefly for the relay to answer after a model switch (serving before the engine listens)", async () => {
+    fake.phase = "serving"
+    fake.model.ref = "file:Qwen4-test.gguf"
+    fake.engineDown = true
+    fake.relayProbes = 0
+    const started = Date.now()
+    const timer = setTimeout(() => {
+      fake.engineDown = false
+    }, 200)
+    const result = await ensureReady(targetFor(fake), "")
+    clearTimeout(timer)
+    const elapsed = Date.now() - started
+    fake.engineDown = false
+    assert.equal(result.ok, true)
+    assert.ok(elapsed >= 150, `returned after ${elapsed} ms, before the relay answered`)
+    assert.ok(fake.relayProbes >= 2, `probes=${fake.relayProbes}`)
+  })
+
   it("cancels the wait when the request is aborted", async () => {
     fake.phase = "booting"
     const controller = new AbortController()
