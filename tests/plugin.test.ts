@@ -615,4 +615,121 @@ describe("Cadger server plugin", () => {
     assert.equal(status.phase, "unreachable")
     assert.equal(status.models.length, 2)
   })
+
+  it("background refresh: a model that appears on the PC joins this location's provider without any manual refresh", async () => {
+    fake.phase = "serving"
+    fake.models = defaultModels()
+    const intervals: { callback: () => void; delay: number; cleared: boolean; id: number }[] = []
+    const realSetInterval = globalThis.setInterval
+    const realClearInterval = globalThis.clearInterval
+    const realNow = Date.now
+    let nextId = 9000
+    try {
+      ;(globalThis as any).setInterval = (callback: () => void, delay: number) => {
+        const entry = { callback, delay, cleared: false, id: nextId++ }
+        intervals.push(entry)
+        return entry.id
+      }
+      ;(globalThis as any).clearInterval = (id: number) => {
+        const entry = intervals.find((item) => item.id === id)
+        if (entry) entry.cleared = true
+      }
+      const mock = createMockContext()
+      const cleanup = await (plugin as any).setup(mock.ctx)
+      await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+      assert.equal(intervals.length, 1)
+      assert.equal(intervals[0].delay, 60_000)
+      assert.deepEqual(mock.providerRecords[0].models.map((model: any) => model.id), [
+        "file:Qwen4-test.gguf",
+        "file:Qwen3.6-test.gguf",
+      ])
+
+      // A model is installed on the PC (from Hermes or the cadger page, say).
+      fake.models.push({ ref: "file:QwenNew-test.gguf", name: "QwenNew test", installed: true, vision: false })
+      // Time passes: the periodic tick fires and re-reads state + library.
+      Date.now = () => realNow() + 61_000
+      intervals[0].callback()
+      await waitFor(() => mock.providerRecords[0].models.some((model: any) => model.id === "file:QwenNew-test.gguf"))
+      assert.deepEqual(mock.providerRecords[0].models.map((model: any) => model.id), [
+        "file:Qwen4-test.gguf",
+        "file:Qwen3.6-test.gguf",
+        "file:QwenNew-test.gguf",
+      ])
+      const status = await mock.rpc("status")
+      assert.ok(status.models.some((model: any) => model.ref === "file:QwenNew-test.gguf"))
+
+      // Nothing to change: a second tick does not rewrite storage or reload the provider.
+      const reloads = mock.providerReloads()
+      intervals[0].callback()
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      assert.equal(mock.providerReloads(), reloads)
+
+      // Unloading the plugin stops the timer.
+      assert.equal(typeof cleanup, "function")
+      cleanup()
+      assert.equal(intervals[0].cleared, true)
+    } finally {
+      fake.models = defaultModels()
+      Date.now = realNow
+      ;(globalThis as any).setInterval = realSetInterval
+      ;(globalThis as any).clearInterval = realClearInterval
+    }
+  })
+
+  it("refreshInterval option: 0 disables the background timer, a value sets its delay in seconds", async () => {
+    const delays: number[] = []
+    const realSetInterval = globalThis.setInterval
+    try {
+      ;(globalThis as any).setInterval = (_callback: () => void, delay: number) => {
+        delays.push(delay)
+        return 9001
+      }
+      const off = createMockContext({ refreshInterval: "0" })
+      await (plugin as any).setup(off.ctx)
+      assert.deepEqual(delays, [])
+      const custom = createMockContext({ refreshInterval: "120" })
+      await (plugin as any).setup(custom.ctx)
+      assert.deepEqual(delays, [120_000])
+    } finally {
+      ;(globalThis as any).setInterval = realSetInterval
+    }
+  })
+
+  it("the request hook refreshes a stale library once the PC is awake", async () => {
+    fake.phase = "serving"
+    fake.models = defaultModels()
+    fake.model = { ref: "file:Qwen4-test.gguf", family: "file", model: "Qwen4-test.gguf", context: "262144", kv: "nvfp4", vision: "yes" }
+    const realNow = Date.now
+    try {
+      const mock = createMockContext()
+      await (plugin as any).setup(mock.ctx)
+      await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+      fake.models.push({ ref: "file:QwenHook-test.gguf", name: "QwenHook test", installed: true, vision: false })
+      Date.now = () => realNow() + 61_000
+      await mock.fireHttpRequest("file:Qwen4-test.gguf")
+      await waitFor(() => mock.providerRecords[0].models.some((model: any) => model.id === "file:QwenHook-test.gguf"))
+    } finally {
+      fake.models = defaultModels()
+      Date.now = realNow
+    }
+  })
+
+  it("a status poll refreshes a stale library (the settings page keeps model lists fresh)", async () => {
+    fake.phase = "serving"
+    fake.models = defaultModels()
+    const realNow = Date.now
+    try {
+      const mock = createMockContext()
+      await (plugin as any).setup(mock.ctx)
+      await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+      fake.models.push({ ref: "file:QwenStatus-test.gguf", name: "QwenStatus test", installed: true, vision: false })
+      Date.now = () => realNow() + 31_000
+      const status = await mock.rpc("status")
+      assert.equal(status.configured, true)
+      await waitFor(() => mock.providerRecords[0].models.some((model: any) => model.id === "file:QwenStatus-test.gguf"))
+    } finally {
+      fake.models = defaultModels()
+      Date.now = realNow
+    }
+  })
 })

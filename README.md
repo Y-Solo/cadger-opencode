@@ -121,8 +121,9 @@ Les réglages enregistrés dans l'interface ont toujours priorité. Sinon :
 ```
 
 Variables d'environnement : `CADGER_URL`, `CADGER_TOKEN`, `CADGER_MAC`,
-`CADGER_WAKE_TIMEOUT`. Le jeton n'est pas mis dans `opencode.json` par défaut :
-saisis-le dans `Réglages > Cadger` (champ masqué).
+`CADGER_WAKE_TIMEOUT`, `CADGER_REFRESH_INTERVAL` (secondes entre deux relectures
+de la bibliothèque du PC, défaut 60, 0 = désactivé). Le jeton n'est pas mis dans
+`opencode.json` par défaut : saisis-le dans `Réglages > Cadger` (champ masqué).
 
 ## Utilisation
 
@@ -138,10 +139,17 @@ saisis-le dans `Réglages > Cadger` (champ masqué).
    général) puis part ; si le PC est utilisé par quelqu'un ou éteint pour ce
    démarrage, tu obtiens immédiatement un message clair.
 
-Les modèles installés sont relus au démarrage et via **Rafraîchir les modèles**
-(ou l'outil `cadger_refresh_models`). La liste est mise en cache : elle reste
-visible PC éteint. La fenêtre de contexte affichée par OpenCode suit celle du PC
-(relue à chaque état `serving`).
+Les modèles installés sont relus au démarrage, **automatiquement toutes les
+60 s** (option `refreshInterval`, en secondes ; 0 désactive), à chaque requête
+quand la liste a vieilli ou que le PC vient d'être réveillé, via le bouton
+**Rafraîchir les modèles** et via l'outil `cadger_refresh_models`. Chaque
+instance du plugin (OpenCode en charge une par dossier/projet) relit ainsi la
+bibliothèque pour son propre emplacement : un modèle téléchargé depuis Hermes,
+la page cadger ou un autre client apparaît tout seul dans la liste déroulante,
+sans redémarrage. La relecture ne réveille jamais le PC et ne recharge le
+fournisseur que si la liste ou la fenêtre de contexte a changé. La liste est
+mise en cache : elle reste visible PC éteint. La fenêtre de contexte affichée
+par OpenCode suit celle du PC (relue à chaque état `serving`).
 
 ### Messages d'erreur
 

@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "cadger"
 name = "Cadger"
-version = "0.2.0"
+version = "0.2.1"
 contract = "1.15"
 entry = "init.ts"
 description = "Réglages et état du PC gaming Cadger : URL, jeton, MAC, réveil et modèles installés."

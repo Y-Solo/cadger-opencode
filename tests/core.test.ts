@@ -5,6 +5,7 @@ import {
   installedModels,
   normalizeBaseUrl,
   normalizeMac,
+  refreshIntervalOf,
   rootOf,
   selectBody,
   sendWakeOnLan,
@@ -43,6 +44,14 @@ describe("settings values", () => {
     assert.equal(wakeTimeoutOf(1), 10)
     assert.equal(wakeTimeoutOf(999999), 3600)
     assert.equal(wakeTimeoutOf("abc"), 300)
+    assert.equal(refreshIntervalOf(""), 60)
+    assert.equal(refreshIntervalOf(undefined), 60)
+    assert.equal(refreshIntervalOf("abc"), 60)
+    assert.equal(refreshIntervalOf("0"), 0)
+    assert.equal(refreshIntervalOf(-5), 0)
+    assert.equal(refreshIntervalOf(1), 5)
+    assert.equal(refreshIntervalOf("120"), 120)
+    assert.equal(refreshIntervalOf(999999), 3600)
   })
 
   it("builds the Wake-on-LAN magic packet", () => {

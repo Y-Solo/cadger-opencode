@@ -26,6 +26,7 @@ import {
   modelRefOf,
   normalizeMac,
   phaseOf,
+  refreshIntervalOf,
   sendWakeOnLan,
   splitRef,
   targetFrom,
@@ -158,6 +159,8 @@ export default Plugin.define({
       const settings = resolveSettings()
       return targetFrom(settings.url, settings.token, settings.mac, settings.wakeTimeout)
     }
+    // Background library refresh interval, per plugin instance (0 = disabled).
+    const refreshMs = refreshIntervalOf(pick(options.refreshInterval, env.CADGER_REFRESH_INTERVAL)) * 1000
 
     // The provider transform reads this snapshot on every replay; keep it in sync.
     const providerState: { target: CadgerTarget; entries: LibraryEntry[]; context: number } = {
@@ -236,12 +239,17 @@ export default Plugin.define({
     const applyLibrary = async (entries: LibraryEntry[], context: number) => {
       const listChanged = listSignature(entries) !== listSignature(storedLibrary.entries)
       const contextChanged = context > 0 && context !== storedLibrary.context
+      const activeChanged =
+        entries.length !== storedLibrary.entries.length ||
+        entries.some((entry, index) => entry.active !== storedLibrary.entries[index]?.active)
       storedLibrary.entries = entries
       if (context > 0) storedLibrary.context = context
-      storedLibrary.updatedAt = Date.now()
       providerState.entries = storedLibrary.entries
       providerState.context = storedLibrary.context
-      await saveLibrary()
+      if (listChanged || contextChanged || activeChanged) {
+        storedLibrary.updatedAt = Date.now()
+        await saveLibrary()
+      }
       if (listChanged || contextChanged) {
         try {
           await ctx.provider.reload()
@@ -328,6 +336,39 @@ export default Plugin.define({
       }
     }
 
+    // ── background library refresh (per plugin instance / location) ─────────
+    // OpenCode loads one plugin instance per location, each with its own provider
+    // registry. A model installed on the PC gaming (from Hermes, the cadger page
+    // or another client) must show up in every location's model list without a
+    // manual refresh: each instance re-reads the library periodically (never
+    // wakes the PC) and reloads its provider only when something changed.
+    const BACKGROUND_RETRY_MS = 5 * 60_000
+    let librarySyncRunning = false
+    let librarySyncFailed = false
+    let librarySyncedAt = 0
+
+    const syncLibraryNow = async (): Promise<void> => {
+      if (librarySyncRunning) return
+      const current = target()
+      if (!current.baseURL) return
+      librarySyncRunning = true
+      try {
+        const probe = await probeLibrary(current)
+        librarySyncFailed = !probe.ok
+      } catch {
+        librarySyncFailed = true
+      } finally {
+        librarySyncedAt = Date.now()
+        librarySyncRunning = false
+      }
+    }
+    const syncLibraryDue = (minAgeMs: number): boolean => {
+      if (refreshMs <= 0 || librarySyncRunning) return false
+      const age = Date.now() - librarySyncedAt
+      if (librarySyncFailed) return age >= BACKGROUND_RETRY_MS
+      return age >= minAgeMs
+    }
+
     const describeActiveModel = (state: any): string => {
       const ref = modelRefOf(state)
       const entry = storedLibrary.entries.find((item) => item.ref === ref)
@@ -365,6 +406,11 @@ export default Plugin.define({
         }
         if (measured) await saveTimings()
         await absorbState(result.state)
+        // The PC is awake now: if the library was stale (or its last read failed while
+        // the PC slept), refresh this location's model list right away.
+        if (refreshMs > 0 && !librarySyncRunning && (librarySyncFailed || Date.now() - librarySyncedAt >= refreshMs)) {
+          void syncLibraryNow()
+        }
       },
       { providerID: PROVIDER_ID },
     )
@@ -842,12 +888,15 @@ export default Plugin.define({
           signal: context.signal,
         })
         if (res.status >= 200 && res.status < 300 && API_MUTATING.has(route.pathname)) {
-          void probeLibrary(current).catch(() => undefined)
+          void syncLibraryNow()
         }
         return { status: res.status, json: JSON.stringify(res.json ?? {}), state: res.state || "" }
       },
       status: async (_input, context) => {
         const current = target()
+        // A page polling status (the Desktop settings page does) also keeps this
+        // location's model list fresh.
+        if (syncLibraryDue(Math.min(refreshMs, 30_000))) void syncLibraryNow()
         // Another server (CLI --standalone…) may have measured a wake since this plugin loaded.
         const savedTimings = await readObject("timings")
         if (savedTimings) {
@@ -954,8 +1003,19 @@ export default Plugin.define({
     })
 
     // First model listing in the background: never blocks server startup, never wakes the PC.
-    if (providerState.target.baseURL) {
-      void probeLibrary(providerState.target).catch(() => undefined)
+    if (providerState.target.baseURL) void syncLibraryNow()
+    // Then re-read it periodically so a model installed on the PC shows up in this
+    // location's model list without any manual refresh. Stopped when the plugin unloads.
+    const syncTimer =
+      refreshMs > 0
+        ? setInterval(() => {
+            if (syncLibraryDue(refreshMs)) void syncLibraryNow()
+          }, refreshMs)
+        : null
+    // Never keep the process alive just for this timer (the server is alive for other reasons).
+    if (syncTimer !== null && typeof (syncTimer as any).unref === "function") (syncTimer as any).unref()
+    return () => {
+      if (syncTimer !== null) clearInterval(syncTimer)
     }
   },
 })

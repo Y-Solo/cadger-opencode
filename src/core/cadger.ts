@@ -110,6 +110,15 @@ export function wakeTimeoutOf(value: unknown, fallback = DEFAULT_WAKE_TIMEOUT): 
   return Math.min(3600, Math.max(10, Math.round(number)))
 }
 
+/** Seconds between two background library refreshes (default 60; 0 disables it; 5..3600 otherwise). */
+export function refreshIntervalOf(value: unknown, fallback = 60): number {
+  if (value === undefined || value === null || value === "") return fallback
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  if (number <= 0) return 0
+  return Math.min(3600, Math.max(5, Math.round(number)))
+}
+
 export function targetFrom(
   url: unknown,
   token: unknown,
