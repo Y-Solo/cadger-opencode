@@ -53,8 +53,11 @@ function check(name: string, ok: boolean, detail = ""): void {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? ` — ${detail}` : ""}`)
 }
 
-function prepareRoot(fakeUrl: string): { root: string; env: NodeJS.ProcessEnv; project: string; configPath: string } {
-  const root = join(tmpdir(), "opencode-cadger-e2e")
+function prepareRoot(
+  fakeUrl: string,
+  name = "opencode-cadger-e2e",
+): { root: string; env: NodeJS.ProcessEnv; project: string; configPath: string } {
+  const root = join(tmpdir(), name)
   rmSync(root, { recursive: true, force: true })
   const project = join(root, "project")
   mkdirSync(join(root, "config", "opencode"), { recursive: true })
@@ -104,27 +107,30 @@ async function main(): Promise<void> {
       .split(/\r?\n/)
       .filter((line) => line.toLowerCase().includes("cadger"))
     check(
-      "opencode models lists cadger/<installed model>",
+      "opencode models lists only the installed PC models (no generic entry, no uninstalled offer)",
       modelLines.some((line) => line.includes("cadger/file:Qwen4-test.gguf")) &&
         modelLines.some((line) => line.includes("cadger/file:Qwen3.6-test.gguf")) &&
+        !modelLines.some((line) => line.trim() === "cadger/cadger") &&
         !models.stdout.includes("not-installed"),
-      `${modelLines.length} line(s)${models.code !== 0 ? ` (exit ${models.code})` : ""}`,
+      `${modelLines.length} line(s): ${modelLines.map((line) => line.trim()).join(", ")}${models.code !== 0 ? ` (exit ${models.code})` : ""}`,
     )
 
-    // 2. A prompt through the fallback entry reaches the relay and streams the answer.
+    // 2. Picking the model the PC already serves does not switch anything and streams the answer.
     fake.chatRequests = []
     fake.selectBodies = []
+    fake.phase = "serving"
+    fake.model = { ref: "file:Qwen4-test.gguf", family: "file", model: "Qwen4-test.gguf", context: "262144", kv: "nvfp4", vision: "yes" }
     const first = await runCli(
-      ["run", "--standalone", "--auto", "-m", "cadger/cadger", "Réponds uniquement : OK"],
+      ["run", "--standalone", "--auto", "-m", "cadger/file:Qwen4-test.gguf", "Réponds uniquement : OK"],
       env,
       project,
     )
     check(
-      "run -m cadger/cadger streams the fake PC's answer",
+      "run -m cadger/file:Qwen4-test.gguf (already active) streams the fake PC's answer",
       first.code === 0 && first.stdout.includes("OK") && fake.chatRequests.length >= 1,
       `exit=${first.code} chats=${fake.chatRequests.length}${first.code !== 0 ? `\nSTDOUT: ${first.stdout.slice(-800)}\nSTDERR: ${first.stderr.slice(-1200)}` : ""}`,
     )
-    check("the fallback model does not switch the PC's model", fake.selectBodies.length === 0, `selects=${fake.selectBodies.length}`)
+    check("an already-active model does not trigger a switch", fake.selectBodies.length === 0, `selects=${fake.selectBodies.length}`)
 
     // 3. Picking a model in the model list switches the PC before the request.
     fake.chatRequests = []
@@ -196,6 +202,41 @@ async function main(): Promise<void> {
     fake.phase = "serving"
   } finally {
     await fake.close()
+  }
+
+  // 6. No installed model known (PC with an empty library): the generic entry is
+  //    offered as the only model, works, and never switches anything.
+  const bare = new FakeCadger({ token: TOKEN, models: [], reply: "OK" })
+  await bare.listen()
+  try {
+    const fallbackRoot = prepareRoot(bare.url, "opencode-cadger-e2e-fallback")
+    const bareModels = await runCli(["models", "--standalone"], fallbackRoot.env, fallbackRoot.project, 90_000)
+    const bareLines = bareModels.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.toLowerCase().includes("cadger"))
+      .map((line) => line.trim())
+    check(
+      "an empty library offers only the generic cadger/cadger entry",
+      bareLines.length === 1 && bareLines[0] === "cadger/cadger",
+      `lines: ${bareLines.join(", ") || "(none)"}${bareModels.code !== 0 ? ` (exit ${bareModels.code})` : ""}`,
+    )
+    bare.chatRequests = []
+    bare.selectBodies = []
+    const fallbackRun = await runCli(
+      ["run", "--standalone", "--auto", "-m", "cadger/cadger", "Réponds uniquement : OK"],
+      fallbackRoot.env,
+      fallbackRoot.project,
+    )
+    check(
+      "the generic cadger/cadger entry answers without switching the PC's model",
+      fallbackRun.code === 0 &&
+        fallbackRun.stdout.includes("OK") &&
+        bare.chatRequests.length >= 1 &&
+        bare.selectBodies.length === 0,
+      `exit=${fallbackRun.code} chats=${bare.chatRequests.length} selects=${bare.selectBodies.length}${fallbackRun.code !== 0 ? `\nSTDOUT: ${fallbackRun.stdout.slice(-800)}\nSTDERR: ${fallbackRun.stderr.slice(-1200)}` : ""}`,
+    )
+  } finally {
+    await bare.close()
   }
 
   const failed = checks.filter((item) => !item.ok)

@@ -341,7 +341,7 @@ export default plugin.defineWindow((ctx) => {
               }),
             ]),
             ui.text(
-              "Choisis le modèle dans la liste déroulante normale d'OpenCode (fournisseur Cadger). L'entrée « Cadger — modèle actif du PC » utilise le modèle déjà chargé sans rien changer.",
+              "La liste déroulante d'OpenCode (fournisseur Cadger) n'affiche que les modèles installés sur le PC gaming ; en choisir un bascule le PC sur ce modèle. Tant qu'aucun modèle installé n'est connu (PC endormi sans cache), l'entrée « Cadger — modèle actif du PC » sert de repli sans rien basculer.",
               { size: 12, color: "text-weak", wrap: true },
             ),
             ui.col({ gap: 6, w: "full" }, modelLines),

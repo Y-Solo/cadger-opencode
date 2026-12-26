@@ -166,7 +166,6 @@ export default Plugin.define({
     const providerID = Provider.ID.make(PROVIDER_ID)
     const buildModels = () => {
       const entries = providerState.entries
-      const active = entries.find((entry) => entry.active)
       const context = providerState.context > 0 ? providerState.context : DEFAULT_CONTEXT
       const make = (id: string, name: string, vision: boolean) => {
         const base = Model.Info.default(providerID, Model.ID.make(id))
@@ -182,11 +181,13 @@ export default Plugin.define({
           limit: { context, output: DEFAULT_OUTPUT },
         }
       }
-      // First entry: "whatever model the PC serves right now" — never switches.
-      return [
-        make(ACTIVE_MODEL_ID, ACTIVE_MODEL_NAME, active ? active.vision : true),
-        ...entries.map((entry) => make(entry.ref, entry.name, entry.vision)),
-      ]
+      // The picker lists only the models installed on the PC gaming. The generic
+      // "whatever model the PC serves right now" entry (which never switches) is
+      // only registered while no installed model is known: OpenCode refuses a
+      // disabled model in a session ("Model unavailable"), so a hidden fallback
+      // is not an option.
+      if (entries.length === 0) return [make(ACTIVE_MODEL_ID, ACTIVE_MODEL_NAME, true)]
+      return entries.map((entry) => make(entry.ref, entry.name, entry.vision))
     }
 
     await ctx.provider.transform((editor) => {

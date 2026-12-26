@@ -182,17 +182,19 @@ describe("Cadger server plugin", () => {
     assert.equal(record.info.settings.baseURL, fake.baseURL)
     assert.equal(record.info.settings.apiKey, TOKEN)
 
+    // Only the installed models are listed: no generic entry, no uninstalled offer.
     const ids = record.models.map((model) => model.id)
-    assert.deepEqual(ids, [ACTIVE_MODEL_ID, "file:Qwen4-test.gguf", "file:Qwen3.6-test.gguf"])
-    assert.equal(record.models[0].name, "Cadger — modèle actif du PC")
-    assert.equal(record.models[1].name, "Qwen4 test (Q4)")
-    assert.equal(record.models[1].providerID, PROVIDER_ID)
-    assert.equal(record.models[1].modelID, "file:Qwen4-test.gguf")
-    assert.equal(record.models[1].capabilities.tools, true)
-    assert.deepEqual(record.models[1].capabilities.input, ["text", "image"])
-    assert.equal(record.models[1].limit.context, 262144)
-    // Only installed models are listed.
+    assert.deepEqual(ids, ["file:Qwen4-test.gguf", "file:Qwen3.6-test.gguf"])
+    assert.ok(record.models.every((model) => model.enabled === true))
+    assert.equal(record.models[0].name, "Qwen4 test (Q4)")
+    assert.equal(record.models[0].providerID, PROVIDER_ID)
+    assert.equal(record.models[0].modelID, "file:Qwen4-test.gguf")
+    assert.equal(record.models[0].capabilities.tools, true)
+    assert.deepEqual(record.models[0].capabilities.input, ["text", "image"])
+    assert.equal(record.models[0].limit.context, 262144)
+    assert.equal(record.models[1].name, "Qwen3.6 test (Q4)")
     assert.equal(ids.includes("file:not-installed.gguf"), false)
+    assert.equal(ids.includes(ACTIVE_MODEL_ID), false)
 
     const settings = await mock.rpc("getSettings")
     assert.deepEqual(settings, {
@@ -326,12 +328,29 @@ describe("Cadger server plugin", () => {
     await sleeper.close()
   })
 
+  it("offers the generic active-model entry only while no installed model is known", async () => {
+    const closed = new FakeCadger({ token: TOKEN })
+    await closed.listen()
+    const port = closed.port
+    await closed.stop()
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: `http://127.0.0.1:${port}`, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+    assert.equal(mock.providerRecords.length, 1)
+    assert.deepEqual(
+      mock.providerRecords[0].models.map((model: any) => [model.id, model.enabled]),
+      [[ACTIVE_MODEL_ID, true]],
+    )
+  })
+
   it("a corrected token reloads the provider and the model list without touching the URL", async () => {
     const mock = createMockContext()
     await (plugin as any).setup(mock.ctx)
     const wrong = await mock.rpc("setSettings", { url: fake.url, token: "wrong-token-0000000000", mac: MAC, wakeTimeout: 60 })
     assert.deepEqual(wrong, { ok: true, error: "" })
     assert.deepEqual(mock.providerRecords[0].models.map((model: any) => model.id), [ACTIVE_MODEL_ID])
+    // With no installed model known, the generic entry is offered so the provider is never empty.
+    assert.equal(mock.providerRecords[0].models[0].enabled, true)
     const status = await mock.rpc("status")
     assert.equal(status.phase, "unauthorized")
     assert.equal(status.error, MESSAGES.unauthorized)
@@ -340,7 +359,6 @@ describe("Cadger server plugin", () => {
     assert.deepEqual(fixed, { ok: true, error: "" })
     assert.equal(mock.providerRecords[0].info.settings.apiKey, TOKEN)
     assert.deepEqual(mock.providerRecords[0].models.map((model: any) => model.id), [
-      ACTIVE_MODEL_ID,
       "file:Qwen4-test.gguf",
       "file:Qwen3.6-test.gguf",
     ])
@@ -356,7 +374,7 @@ describe("Cadger server plugin", () => {
       await (plugin as any).setup(mock.ctx)
       assert.equal(mock.providerRecords.length, 1)
       assert.equal(mock.providerRecords[0].info.settings.baseURL, fake.baseURL)
-      await waitFor(() => mock.providerRecords[0].models.length >= 3)
+      await waitFor(() => mock.providerRecords[0].models.length >= 2)
 
       const saved = await mock.rpc("setSettings", { url: fake.url, token: "", mac: "", wakeTimeout: 90 })
       assert.deepEqual(saved, { ok: true, error: "" })
@@ -385,7 +403,7 @@ describe("Cadger server plugin", () => {
     const mock = createMockContext()
     await (plugin as any).setup(mock.ctx)
     await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
-    assert.equal(mock.providerRecords[0].models.length, 3)
+    assert.equal(mock.providerRecords[0].models.length, 2)
 
     const saved: Record<string, any> = {}
     for (const [key, value] of mock.store.entries()) saved[key] = value
@@ -409,7 +427,7 @@ describe("Cadger server plugin", () => {
     assert.equal(second.providerRecords.length, 1)
     assert.equal(second.providerRecords[0].info.settings.baseURL, `http://127.0.0.1:${port}/v1`)
     const ids = second.providerRecords[0].models.map((model: any) => model.id)
-    assert.deepEqual(ids, [ACTIVE_MODEL_ID, "file:Qwen4-test.gguf", "file:Qwen3.6-test.gguf"])
+    assert.deepEqual(ids, ["file:Qwen4-test.gguf", "file:Qwen3.6-test.gguf"])
     const status = await second.rpc("status")
     assert.equal(status.configured, true)
     assert.equal(status.ok, false)

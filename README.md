@@ -6,12 +6,17 @@ gaming ; une requête réveille le PC en **Wake-on-LAN** s'il dort, attend qu'il
 serve, bascule sur le modèle choisi dans la liste déroulante d'OpenCode, puis
 transmet la requête au relais OpenAI-compatible de cadger.
 
-- **Un seul fournisseur, les vrais modèles** : chaque modèle installé sur le PC
-  gaming apparaît dans la liste déroulante d'OpenCode (`cadger/file:Qwen4….gguf`,
-  …), plus une entrée générique **« Cadger — modèle actif du PC »** qui utilise
-  le modèle déjà chargé sans rien changer. Choisir un modèle dans la liste
-  d'OpenCode bascule le PC sur ce modèle (le contexte, le cache KV et le lecteur
-  d'images sont conservés).
+- **Un seul fournisseur, uniquement les modèles installés** : la liste
+  déroulante d'OpenCode n'affiche que les modèles réellement installés sur le PC
+  gaming (`cadger/file:Qwen4….gguf`, `cadger/file:Qwen3.6….gguf`, …). Choisir un
+  modèle dans la liste bascule le PC sur ce modèle (le contexte, le cache KV et
+  le lecteur d'images sont conservés). Les offres non installées ne sont jamais
+  affichées. Tant qu'aucun modèle installé n'est connu (premier démarrage PC
+  endormi sans cache), une entrée de repli **« Cadger — modèle actif du PC »**
+  reste proposée ; dès que les vrais modèles sont connus, elle disparaît de la
+  liste (OpenCode refuse un modèle désactivé dans une session : une session qui
+  l'aurait choisie avant ce premier rafraîchissement demande simplement de
+  resélectionner un modèle).
 - **Réveil automatique** : avant chaque requête au fournisseur Cadger (agent,
   titre de session, compaction, génération), le plugin vérifie l'état du PC. S'il
   dort, il envoie le paquet magique et attend l'événement `serving` (SSE
@@ -46,14 +51,16 @@ opencode plugin add github:Y-Solo/cadger-opencode
 Équivalents :
 
 ```sh
-opencode plugin add github:Y-Solo/cadger-opencode#v0.1.0      # version précise d'un tag
+opencode plugin add github:Y-Solo/cadger-opencode#v0.1.1      # version précise d'un tag
 opencode plugin add github:Y-Solo/cadger-opencode#<commit>    # commit précis
-opencode plugin add opencode-cadger@0.1.0                     # paquet npm, une fois publié
 ```
 
-Un nom nu (`opencode-cadger`) ou un dépôt sans tag (`github:Y-Solo/cadger-opencode`)
-**reste sur la version installée** : rien ne change tout seul. `opencode plugin check`
-signale les nouveautés, `opencode plugin update` les installe quand tu le décides.
+Le plugin s'installe **directement depuis GitHub** : aucun compte npm n'est
+nécessaire, ni pour toi ni pour les utilisateurs. Un dépôt sans tag
+(`github:Y-Solo/cadger-opencode`) **reste sur la version installée** : rien ne
+change tout seul. `opencode plugin check` signale les nouveautés,
+`opencode plugin update` les installe quand tu le décides (ou passe par un tag
+précis pour épingler une version).
 
 > L'interface Desktop n'a pas d'installeur de plugins : l'installation se fait
 > par cette commande (ou un script qui la lance), puis **tout se configure dans
@@ -103,12 +110,13 @@ saisis-le dans `Réglages > Cadger` (champ masqué).
 ## Utilisation
 
 1. Ouvre la liste des modèles d'OpenCode et choisis le fournisseur **Cadger**.
-2. Choisis un modèle :
-   - **`Cadger — modèle actif du PC`** (`cadger/cadger`) : le PC sert le modèle
-     qu'il a déjà chargé, rien n'est basculé ;
-   - un modèle installé (`cadger/file:Qwen4-….gguf`, …) : si le PC ne sert pas
-     ce modèle, il bascule dessus avant de répondre (le moteur recharge le
-     modèle, compte ~20 à 60 s selon la machine).
+2. Choisis un modèle installé (`cadger/file:Qwen4-….gguf`, …) : si le PC ne
+   sert pas ce modèle, il bascule dessus avant de répondre (le moteur recharge
+   le modèle, compte ~20 à 60 s selon la machine). Si aucun modèle installé
+   n'est encore connu (PC endormi sans cache), la liste ne contient que
+   **`Cadger — modèle actif du PC`** : elle réveille le PC et utilise le modèle
+   déjà chargé sans rien basculer, puis les vrais modèles remplacent cette
+   entrée au rafraîchissement suivant.
 3. Envoie ton message. Si le PC dort, la requête attend le réveil (≈ 50 s en
    général) puis part ; si le PC est utilisé par quelqu'un ou éteint pour ce
    démarrage, tu obtiens immédiatement un message clair.
@@ -144,7 +152,10 @@ visible PC éteint. La fenêtre de contexte affichée par OpenCode suit celle du
 - **Part Server** (`src/index.ts`, `@opencode/plugin`) :
   - `ctx.provider.transform` ajoute le fournisseur `cadger`
     (`@opencode/ai/providers/openai-compatible`, `baseURL` = `http://<pc>:8081/v1`,
-    `apiKey` = jeton) et ses modèles (`Model.Info`) ;
+    `apiKey` = jeton) et ses modèles (`Model.Info`) : uniquement les modèles
+    installés ; l'entrée de repli `cadger/cadger` n'est enregistrée que si
+    aucun modèle installé n'est connu (OpenCode refuse un modèle désactivé dans
+    une session, un repli masqué n'est donc pas possible) ;
   - `ctx.session.hook("http.request", …, { providerID: "cadger" })` réveille /
     bascule le modèle avant chaque requête du fournisseur, avec `AbortSignal`
     (arrêter le tour annule l'attente) ;
@@ -168,8 +179,10 @@ visible PC éteint. La fenêtre de contexte affichée par OpenCode suit celle du
   Aucun import interne d'OpenCode, aucun hook `experimental.*`.
 - Le contrat avec le PC gaming est son API v1 stable ; le plugin est un simple
   client HTTP/SSE du contrôleur cadger.
-- Version du plugin épinglée : `opencode plugin add` sans plage ne se met pas à
-  jour tout seul ; `opencode plugin update` reste volontaire.
+- Version du plugin épinglée : `opencode plugin add github:Y-Solo/cadger-opencode`
+  ne se met pas à jour tout seul ; `opencode plugin update` reste volontaire
+  (ou installe un tag précis `#vX.Y.Z`). Aucune dépendance à npm : installation
+  et versions passent par GitHub uniquement.
 - La CI teste le paquet contre `@opencode/plugin` épinglé (2.6.7) et un faux
   serveur cadger ; `tests/e2e/run.ts` rejoue les scénarios contre un vrai
   OpenCode isolé (réveil, bascule, erreur `human`).
@@ -198,15 +211,24 @@ bibliothèque, bascule de modèle, chat streaming). `tests/e2e/run.ts` lance un
 OpenCode réel en mode isolé (dossiers XDG temporaires, `--standalone`) : rien
 n'est écrit dans ta configuration OpenCode.
 
-### Publier sur npm (mainteneur)
+### Versions et releases (mainteneur)
 
-1. Pousser un tag `vX.Y.Z` (version identique dans `package.json` et
-   `gui/plugin.toml`).
-2. `.github/workflows/publish.yml` relance les tests puis publie
-   `opencode-cadger` avec provenance OIDC. Configure une fois sur npmjs.com le
-   *trusted publisher* : dépôt `Y-Solo/cadger-opencode`, workflow `publish.yml`
-   (aucun secret npm n'est nécessaire). Remplace `0.1.0` par la version publiée
-   dans les exemples ci-dessus.
+Aucune publication npm : les versions sont des **tags GitHub**.
+
+1. Bumper la version à l'identique dans `package.json` et `gui/plugin.toml`
+   (ex. `0.1.1`), commit sur `main`.
+2. Pousser le tag :
+
+   ```sh
+   git tag v0.1.1
+   git push origin v0.1.1
+   ```
+
+3. `.github/workflows/release.yml` vérifie que le tag correspond aux deux
+   versions, relance `npm ci`, le typecheck et les tests, puis crée la
+   **GitHub Release** (`gh release create --generate-notes`).
+4. Les utilisateurs installent `github:Y-Solo/cadger-opencode` (et mettent à
+   jour avec `opencode plugin update`) ou épinglent `github:Y-Solo/cadger-opencode#v0.1.1`.
 
 ## Licence
 

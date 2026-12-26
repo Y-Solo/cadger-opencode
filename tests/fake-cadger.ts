@@ -65,9 +65,10 @@ export class FakeCadger {
     this.options = options
     this.phase = options.phase ?? "serving"
     this.models = (options.models ?? defaultModels()).map((model) => ({ ...model }))
+    const activeRef = options.activeRef ?? this.models[0]?.ref ?? "file:none-installed.gguf"
     this.model = {
-      ...splitRef(options.activeRef ?? this.models[0].ref),
-      ref: options.activeRef ?? this.models[0].ref,
+      ...splitRef(activeRef),
+      ref: activeRef,
       context: options.context ?? "262144",
       kv: options.kv ?? "nvfp4",
       vision: options.vision ?? "yes",

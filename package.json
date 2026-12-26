@@ -1,9 +1,17 @@
 {
   "name": "opencode-cadger",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Cadger for OpenCode: a PC gaming's on-demand LLM as a provider, with automatic Wake-on-LAN, model switching and a Desktop settings page",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://github.com/Y-Solo/cadger-opencode#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Y-Solo/cadger-opencode.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Y-Solo/cadger-opencode/issues"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
