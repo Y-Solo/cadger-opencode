@@ -1,0 +1,398 @@
+import assert from "node:assert/strict"
+import { after, before, describe, it } from "node:test"
+import plugin from "../src/index"
+import { ACTIVE_MODEL_ID, MESSAGES, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE } from "../src/core/protocol"
+import { FakeCadger, defaultModels } from "./fake-cadger"
+
+const TOKEN = "plugin-token-0123456789abcdef"
+const MAC = "18:c0:4d:29:79:d8"
+
+interface Recorded {
+  info: any
+  models: any[]
+}
+
+function createMockContext(options: Record<string, unknown> = {}) {
+  const store = new Map<string, any>()
+  const providerRecords: Recorded[] = []
+  let providerTransform: ((editor: any) => void) | null = null
+  let providerReloads = 0
+
+  const replayProvider = () => {
+    providerRecords.length = 0
+    providerTransform?.({
+      add(input: Recorded) {
+        providerRecords.push({ info: input.info, models: [...input.models] })
+      },
+    })
+  }
+
+  const hooks: { name: string; callback: (event: any) => Promise<void> | void; options: any }[] = []
+  const tools = new Map<string, any>()
+  let rpcHandlers: Record<string, (input: any, context: any) => Promise<any>> | null = null
+
+  const ctx: any = {
+    options,
+    app: { version: "2.6.6" },
+    location: { directory: "/tmp", project: { id: "p", directory: "/tmp", canonical: "/tmp" } },
+    storage: {
+      async get(key: string) {
+        return store.has(key) ? structuredClone(store.get(key)) : undefined
+      },
+      async set(key: string, value: any) {
+        store.set(key, structuredClone(value))
+      },
+      async remove(key: string) {
+        store.delete(key)
+      },
+      async scan() {
+        return { entries: [] }
+      },
+    },
+    provider: {
+      transform: async (callback: (editor: any) => void) => {
+        providerTransform = callback
+        replayProvider()
+        return {
+          dispose: async () => {
+            providerTransform = null
+            replayProvider()
+          },
+        }
+      },
+      reload: async () => {
+        providerReloads += 1
+        replayProvider()
+      },
+    },
+    session: {
+      hook: async (name: string, callback: (event: any) => Promise<void> | void, hookOptions?: any) => {
+        hooks.push({ name, callback, options: hookOptions })
+        return { dispose: async () => undefined }
+      },
+    },
+    tool: {
+      transform: async (callback: (editor: any) => void) => {
+        tools.clear()
+        const namespaces: Record<string, string> = {}
+        const pending: { name: string; namespace?: string; tool: any }[] = []
+        callback({
+          namespace(namespace: { name: string; description: string }) {
+            namespaces[namespace.name] = namespace.description
+          },
+          add(tool: any) {
+            pending.push({ name: tool.name, namespace: tool.options?.namespace, tool })
+          },
+        })
+        for (const item of pending) {
+          const namespace = item.namespace || Object.keys(namespaces)[0] || ""
+          tools.set(namespace ? `${namespace}_${item.name}` : item.name, item.tool)
+        }
+        return { dispose: async () => undefined }
+      },
+      reload: async () => undefined,
+    },
+    rpc: {
+      register: async (_definition: any, handlers: Record<string, (input: any, context: any) => Promise<any>>) => {
+        rpcHandlers = handlers
+        return { dispose: async () => undefined, events: { emit: async () => undefined } }
+      },
+    },
+  }
+
+  return {
+    ctx,
+    store,
+    providerRecords,
+    providerReloads: () => providerReloads,
+    hooks,
+    tools,
+    rpc: (method: string, input: any = {}, signal: AbortSignal = new AbortController().signal) => {
+      if (!rpcHandlers || !rpcHandlers[method]) throw new Error(`no RPC handler ${method}`)
+      return rpcHandlers[method](input, { signal, error: () => ({}) })
+    },
+    fireHttpRequest: async (modelID: string, signal?: AbortSignal) => {
+      const hook = hooks.find((item) => item.name === "http.request")
+      if (!hook) throw new Error("no http.request hook")
+      const request = new Request("http://127.0.0.1/v1/chat/completions", { method: "POST", body: "{}", signal })
+      await hook.callback({
+        sessionID: "ses_test",
+        agent: "build",
+        kind: "primary",
+        model: { providerID: PROVIDER_ID, id: modelID },
+        request,
+      })
+    },
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const started = Date.now()
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) throw new Error("condition not met in time")
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+}
+
+describe("Cadger server plugin", () => {
+  let fake: FakeCadger
+
+  before(async () => {
+    fake = new FakeCadger({ token: TOKEN, models: defaultModels(), bootDelayMs: 120, switchDelayMs: 100 })
+    await fake.listen()
+  })
+  after(async () => {
+    await fake.close()
+  })
+
+  it("is a V2 plugin with the stable id", () => {
+    assert.equal((plugin as any).id, "cadger")
+    assert.equal(typeof (plugin as any).setup, "function")
+  })
+
+  it("registers nothing until the URL is configured, then exposes Cadger and the installed PC models", async () => {
+    delete process.env.CADGER_URL
+    delete process.env.CADGER_TOKEN
+    delete process.env.CADGER_MAC
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+
+    assert.equal(mock.providerRecords.length, 0)
+    const initial = await mock.rpc("getSettings")
+    assert.deepEqual(initial, { url: "", token: "", mac: "", wakeTimeout: 300 })
+    const statusBefore = await mock.rpc("status")
+    assert.equal(statusBefore.configured, false)
+    assert.equal(statusBefore.ok, false)
+    assert.deepEqual(statusBefore.models, [])
+
+    const saved = await mock.rpc("setSettings", {
+      url: fake.url,
+      token: TOKEN,
+      mac: "18:C0:4D:29:79:D8",
+      wakeTimeout: 120,
+    })
+    assert.deepEqual(saved, { ok: true, error: "" })
+
+    assert.equal(mock.providerRecords.length, 1)
+    const record = mock.providerRecords[0]
+    assert.equal(record.info.id, PROVIDER_ID)
+    assert.equal(record.info.name, PROVIDER_NAME)
+    assert.equal(record.info.activation, "enabled")
+    assert.equal(record.info.package, PROVIDER_PACKAGE)
+    assert.equal(record.info.settings.baseURL, fake.baseURL)
+    assert.equal(record.info.settings.apiKey, TOKEN)
+
+    const ids = record.models.map((model) => model.id)
+    assert.deepEqual(ids, [ACTIVE_MODEL_ID, "file:Qwen4-test.gguf", "file:Qwen3.6-test.gguf"])
+    assert.equal(record.models[0].name, "Cadger — modèle actif du PC")
+    assert.equal(record.models[1].name, "Qwen4 test (Q4)")
+    assert.equal(record.models[1].providerID, PROVIDER_ID)
+    assert.equal(record.models[1].modelID, "file:Qwen4-test.gguf")
+    assert.equal(record.models[1].capabilities.tools, true)
+    assert.deepEqual(record.models[1].capabilities.input, ["text", "image"])
+    assert.equal(record.models[1].limit.context, 262144)
+    // Only installed models are listed.
+    assert.equal(ids.includes("file:not-installed.gguf"), false)
+
+    const settings = await mock.rpc("getSettings")
+    assert.deepEqual(settings, {
+      url: fake.url.replace(/\/$/, ""),
+      token: TOKEN,
+      mac: "18c04d2979d8",
+      wakeTimeout: 120,
+    })
+
+    const status = await mock.rpc("status")
+    assert.equal(status.configured, true)
+    assert.equal(status.ok, true)
+    assert.equal(status.phase, "serving")
+    assert.equal(status.modelRef, "file:Qwen4-test.gguf")
+    assert.equal(status.modelName, "Qwen4 test (Q4)")
+    assert.equal(status.context, "262144")
+    assert.equal(status.kv, "nvfp4")
+    assert.equal(status.vision, "yes")
+    assert.equal(status.models.length, 2)
+    assert.equal(status.models[0].active, true)
+    assert.equal(status.models[1].active, false)
+  })
+
+  it("wakes/switches before a request to the Cadger provider only, and fails clearly on human/off", async () => {
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+
+    const hook = mock.hooks.find((item) => item.name === "http.request")
+    assert.ok(hook)
+    assert.deepEqual(hook?.options, { providerID: PROVIDER_ID })
+
+    // Picking another model in OpenCode's model list switches the PC.
+    fake.phase = "serving"
+    fake.selectBodies = []
+    await mock.fireHttpRequest("file:Qwen3.6-test.gguf")
+    assert.equal(fake.model.ref, "file:Qwen3.6-test.gguf")
+    assert.deepEqual(fake.selectBodies.at(-1), {
+      family: "file",
+      model: "Qwen3.6-test.gguf",
+      vision: "yes",
+      context: "262144",
+      kv: "nvfp4",
+    })
+
+    // The generic "cadger" entry leaves the PC's active model alone.
+    fake.selectBodies = []
+    await mock.fireHttpRequest(ACTIVE_MODEL_ID)
+    assert.equal(fake.selectBodies.length, 0)
+
+    // The fallback model picks up the new active flag on the next status.
+    const status = await mock.rpc("status")
+    assert.equal(status.modelRef, "file:Qwen3.6-test.gguf")
+    assert.equal(status.models.find((model: any) => model.active)?.ref, "file:Qwen3.6-test.gguf")
+    assert.equal(status.lastWakeSeconds, 0)
+
+    // human: clear error, never a long wait, and no switch request.
+    fake.phase = "human"
+    fake.selectBodies = []
+    await assert.rejects(() => mock.fireHttpRequest("file:Qwen4-test.gguf"), (error: Error) => {
+      assert.equal(error.message, MESSAGES.in_use)
+      return true
+    })
+    assert.equal(fake.selectBodies.length, 0)
+
+    fake.phase = "off"
+    await assert.rejects(() => mock.fireHttpRequest("file:Qwen4-test.gguf"), (error: Error) => {
+      assert.equal(error.message, MESSAGES.retired)
+      return true
+    })
+    fake.phase = "serving"
+  })
+
+  it("exposes cadger_status, cadger_wake and cadger_refresh_models tools", async () => {
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+
+    assert.deepEqual([...mock.tools.keys()].sort(), ["cadger_refresh_models", "cadger_status", "cadger_wake"])
+    const statusTool = mock.tools.get("cadger_status")
+    const text = await statusTool.execute({}, { signal: new AbortController().signal, progress: async () => undefined })
+    assert.match(text.content, /Phase : serving/)
+    assert.match(text.content, /Modèles installés :/)
+
+    const refresh = mock.tools.get("cadger_refresh_models")
+    const refreshed = await refresh.execute({}, { signal: new AbortController().signal, progress: async () => undefined })
+    assert.match(refreshed.content, /2 modèle\(s\) installé\(s\)/)
+
+    fake.phase = "human"
+    const wake = mock.tools.get("cadger_wake")
+    const refused = await wake.execute({}, { signal: new AbortController().signal, progress: async () => undefined })
+    assert.equal(refused.content, MESSAGES.in_use)
+    fake.phase = "serving"
+  })
+
+  it("refreshModels re-reads the library and reloads the provider", async () => {
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+    const before = mock.providerReloads()
+
+    fake.models.push({ ref: "file:QwenNew-test.gguf", name: "QwenNew test", installed: true, vision: false })
+    const refreshed = await mock.rpc("refreshModels")
+    assert.deepEqual(refreshed, { ok: true, count: 3, error: "" })
+    assert.ok(mock.providerReloads() > before)
+    const ids = mock.providerRecords[0].models.map((model: any) => model.id)
+    assert.ok(ids.includes("file:QwenNew-test.gguf"))
+    const added = mock.providerRecords[0].models.find((model: any) => model.id === "file:QwenNew-test.gguf")
+    assert.deepEqual(added.capabilities.input, ["text"])
+
+    fake.models = fake.models.filter((model) => model.ref !== "file:QwenNew-test.gguf")
+    await mock.rpc("refreshModels")
+  })
+
+  it("wake RPC wakes a sleeping PC and waits for serving", async () => {
+    const sleeper = new FakeCadger({ token: TOKEN, models: defaultModels(), bootDelayMs: 100 })
+    await sleeper.listen()
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: sleeper.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+    await sleeper.stop()
+
+    // Without a real NIC here the magic packet goes nowhere: simulate the boot it triggers.
+    const pending = mock.rpc("wake")
+    setTimeout(() => void sleeper.boot(), 120)
+    const woke = await pending
+    assert.deepEqual(woke, { ok: true, phase: "serving", error: "" })
+    const status = await mock.rpc("status")
+    assert.equal(status.ok, true)
+    assert.ok(status.lastWakeSeconds > 0)
+    await sleeper.close()
+  })
+
+  it("reads CADGER_URL / CADGER_TOKEN / CADGER_MAC from the environment, and a saved empty value overrides it", async () => {
+    process.env.CADGER_URL = fake.url
+    process.env.CADGER_TOKEN = TOKEN
+    process.env.CADGER_MAC = MAC
+    try {
+      const mock = createMockContext()
+      await (plugin as any).setup(mock.ctx)
+      assert.equal(mock.providerRecords.length, 1)
+      assert.equal(mock.providerRecords[0].info.settings.baseURL, fake.baseURL)
+      await waitFor(() => mock.providerRecords[0].models.length >= 3)
+
+      const saved = await mock.rpc("setSettings", { url: fake.url, token: "", mac: "", wakeTimeout: 90 })
+      assert.deepEqual(saved, { ok: true, error: "" })
+      assert.equal(mock.providerRecords[0].info.settings.apiKey, false)
+      const settings = await mock.rpc("getSettings")
+      assert.equal(settings.token, "")
+      assert.equal(settings.mac, "")
+      assert.equal(settings.wakeTimeout, 90)
+    } finally {
+      delete process.env.CADGER_URL
+      delete process.env.CADGER_TOKEN
+      delete process.env.CADGER_MAC
+    }
+  })
+
+  it("plugin options work as defaults", async () => {
+    const mock = createMockContext({ url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: "120" })
+    await (plugin as any).setup(mock.ctx)
+    assert.equal(mock.providerRecords.length, 1)
+    assert.equal(mock.providerRecords[0].info.settings.apiKey, TOKEN)
+    const settings = await mock.rpc("getSettings")
+    assert.equal(settings.wakeTimeout, 120)
+  })
+
+  it("keeps the cached library across a restart when the PC is unreachable", async () => {
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+    assert.equal(mock.providerRecords[0].models.length, 3)
+
+    const saved: Record<string, any> = {}
+    for (const [key, value] of mock.store.entries()) saved[key] = value
+
+    const offline = await import("node:http")
+    const port = await new Promise<number>((resolve) => {
+      const server = offline.createServer()
+      server.listen(0, "127.0.0.1", () => {
+        const address = server.address()
+        const chosen = address && typeof address === "object" ? address.port : 0
+        server.close(() => resolve(chosen))
+      })
+    })
+
+    const second = createMockContext()
+    for (const [key, value] of Object.entries(saved)) second.store.set(key, value)
+    if (saved.settings) saved.settings.url = `http://127.0.0.1:${port}`
+    // Replace the stored settings URL with the closed port to simulate a sleeping PC.
+    second.store.set("settings", { url: `http://127.0.0.1:${port}`, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+    await (plugin as any).setup(second.ctx)
+    assert.equal(second.providerRecords.length, 1)
+    assert.equal(second.providerRecords[0].info.settings.baseURL, `http://127.0.0.1:${port}/v1`)
+    const ids = second.providerRecords[0].models.map((model: any) => model.id)
+    assert.deepEqual(ids, [ACTIVE_MODEL_ID, "file:Qwen4-test.gguf", "file:Qwen3.6-test.gguf"])
+    const status = await second.rpc("status")
+    assert.equal(status.configured, true)
+    assert.equal(status.ok, false)
+    assert.equal(status.phase, "unreachable")
+    assert.equal(status.models.length, 2)
+  })
+})

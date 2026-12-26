@@ -1,0 +1,11 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "cadger"
+name = "Cadger"
+version = "0.1.0"
+contract = "1.15"
+entry = "init.ts"
+description = "Réglages et état du PC gaming Cadger : URL, jeton, MAC, réveil et modèles installés."
+capabilities = ["server-rpc"]
+authors = ["Y-Solo"]
+homepage = "https://github.com/Y-Solo/cadger-opencode"
+license = "MIT"
