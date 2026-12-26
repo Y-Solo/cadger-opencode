@@ -326,6 +326,27 @@ describe("Cadger server plugin", () => {
     await sleeper.close()
   })
 
+  it("a corrected token reloads the provider and the model list without touching the URL", async () => {
+    const mock = createMockContext()
+    await (plugin as any).setup(mock.ctx)
+    const wrong = await mock.rpc("setSettings", { url: fake.url, token: "wrong-token-0000000000", mac: MAC, wakeTimeout: 60 })
+    assert.deepEqual(wrong, { ok: true, error: "" })
+    assert.deepEqual(mock.providerRecords[0].models.map((model: any) => model.id), [ACTIVE_MODEL_ID])
+    const status = await mock.rpc("status")
+    assert.equal(status.phase, "unauthorized")
+    assert.equal(status.error, MESSAGES.unauthorized)
+
+    const fixed = await mock.rpc("setSettings", { url: fake.url, token: TOKEN, mac: MAC, wakeTimeout: 60 })
+    assert.deepEqual(fixed, { ok: true, error: "" })
+    assert.equal(mock.providerRecords[0].info.settings.apiKey, TOKEN)
+    assert.deepEqual(mock.providerRecords[0].models.map((model: any) => model.id), [
+      ACTIVE_MODEL_ID,
+      "file:Qwen4-test.gguf",
+      "file:Qwen3.6-test.gguf",
+    ])
+    assert.equal((await mock.rpc("status")).ok, true)
+  })
+
   it("reads CADGER_URL / CADGER_TOKEN / CADGER_MAC from the environment, and a saved empty value overrides it", async () => {
     process.env.CADGER_URL = fake.url
     process.env.CADGER_TOKEN = TOKEN

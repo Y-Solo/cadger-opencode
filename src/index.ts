@@ -510,7 +510,8 @@ export default Plugin.define({
         } catch {
           // the next reload will pick the new settings up
         }
-        if (urlChanged && next.baseURL) await probeLibrary(next)
+        // A new address or a corrected token needs a fresh look at the PC (fast timeouts, no wake).
+        if ((urlChanged || previous.token !== next.token) && next.baseURL) await probeLibrary(next)
         return { ok: true, error: "" }
       },
       refreshModels: async (_input, context) => {
