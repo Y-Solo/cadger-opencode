@@ -435,6 +435,12 @@ export default Plugin.define({
     await ctx.rpc.register(CadgerRpc, {
       status: async (_input, context) => {
         const current = target()
+        // Another server (CLI --standalone…) may have measured a wake since this plugin loaded.
+        const savedTimings = await readObject("timings")
+        if (savedTimings) {
+          if (typeof savedTimings.wake === "number") timings.wake = savedTimings.wake
+          if (typeof savedTimings.switch === "number") timings.switch = savedTimings.switch
+        }
         const base = {
           configured: !!current.baseURL,
           ok: false,
